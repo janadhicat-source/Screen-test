@@ -12,15 +12,15 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * On-device TextToSpeech replay engine with instant barge-in interruption,
- * mute support, subtle emotional pitch/rate shaping, and adjustable speech rate.
+ * On-device TextToSpeech voice output engine used for transcript replay with
+ * instant barge-in interruption, speech rate, and mood-aware vocal shaping.
  */
 class VoiceOutputEngine(context: Context) {
 
     private var tts: TextToSpeech? = null
     private var isInitialized = false
     private var currentSpeechRate = 1.05f
-    private var currentMood = EmotionMood.WARM
+    private var currentMood = EmotionMood.NEUTRAL
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -38,7 +38,7 @@ class VoiceOutputEngine(context: Context) {
                     ) {
                         tts?.setLanguage(Locale.US)
                     }
-                    tts?.setSpeechRate(currentSpeechRate)
+                    applyVocalTone()
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             _isSpeaking.value = true
@@ -71,12 +71,21 @@ class VoiceOutputEngine(context: Context) {
     fun setSpeechRate(rate: Float) {
         currentSpeechRate = rate.coerceIn(0.75f, 1.5f)
         if (isInitialized) {
-            tts?.setSpeechRate(currentSpeechRate)
+            applyVocalTone()
         }
     }
 
     fun setMood(mood: EmotionMood) {
         currentMood = mood
+        if (isInitialized) {
+            applyVocalTone()
+        }
+    }
+
+    private fun applyVocalTone() {
+        val effectiveRate = (currentSpeechRate * currentMood.ttsRateMultiplier).coerceIn(0.65f, 1.65f)
+        tts?.setSpeechRate(effectiveRate)
+        tts?.setPitch(currentMood.ttsPitch)
     }
 
     fun speak(text: String) {
@@ -89,15 +98,7 @@ class VoiceOutputEngine(context: Context) {
             .trim()
         if (!isInitialized || cleanText.isBlank()) return
         try {
-            val (pitchScale, rateScale) = when (currentMood) {
-                EmotionMood.LAUGHING, EmotionMood.EXCITED -> 1.09f to 1.06f
-                EmotionMood.SAD, EmotionMood.EMPATHETIC -> 0.94f to 0.92f
-                EmotionMood.CALM -> 0.97f to 0.94f
-                EmotionMood.WARM -> 1.03f to 1.0f
-                EmotionMood.NEUTRAL -> 1.0f to 1.0f
-            }
-            tts?.setPitch(pitchScale)
-            tts?.setSpeechRate((currentSpeechRate * rateScale).coerceIn(0.7f, 1.6f))
+            applyVocalTone()
             val utteranceId = "sp_${UUID.randomUUID()}"
             tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
             _isSpeaking.value = true

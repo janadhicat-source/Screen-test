@@ -10,10 +10,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency streaming PCM player for Gemini Live native audio output (24kHz, 16-bit mono PCM).
- * Supports instant barge-in interruption by pausing and flushing the AudioTrack buffer immediately.
+ * Tracks flush generations so barge-in interruptions cancel pending tail states instantaneously
+ * without cutting off expressive emotional speech endings.
  */
 class PcmAudioPlayer(
     private val sampleRateHz: Int = 24_000
@@ -24,6 +26,7 @@ class PcmAudioPlayer(
 
     private var audioTrack: AudioTrack? = null
     private val isMutedFlag = AtomicBoolean(false)
+    private val flushGeneration = AtomicLong(0L)
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
@@ -82,8 +85,9 @@ class PcmAudioPlayer(
 
     fun enqueue(pcmBytes: ByteArray) {
         if (pcmBytes.isEmpty() || isMutedFlag.get()) return
+        val scheduledGen = flushGeneration.get()
         writerExecutor.execute {
-            if (isMutedFlag.get()) return@execute
+            if (isMutedFlag.get() || flushGeneration.get() != scheduledGen) return@execute
             val track = ensureTrack() ?: return@execute
             try {
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
@@ -100,19 +104,32 @@ class PcmAudioPlayer(
     }
 
     fun markTurnComplete() {
+        val scheduledGen = flushGeneration.get()
         writerExecutor.execute {
+            if (flushGeneration.get() != scheduledGen || isMutedFlag.get()) {
+                _isPlaying.value = false
+                return@execute
+            }
             val elapsed = System.currentTimeMillis() - lastWriteTimestampMs
-            if (elapsed > 350L) {
+            if (elapsed > 380L) {
                 _isPlaying.value = false
             } else {
-                // Brief tail so the final phoneme finishes smoothly before indicator turns off.
-                runCatching { Thread.sleep(320L) }
-                _isPlaying.value = false
+                // Wait in short slices so barge-in flush cancels the tail sleep immediately.
+                var remaining = 340L - elapsed.coerceAtLeast(0L)
+                while (remaining > 0L && flushGeneration.get() == scheduledGen && !isMutedFlag.get()) {
+                    val step = remaining.coerceAtMost(50L)
+                    runCatching { Thread.sleep(step) }
+                    remaining -= step
+                }
+                if (flushGeneration.get() == scheduledGen) {
+                    _isPlaying.value = false
+                }
             }
         }
     }
 
     fun flush() {
+        flushGeneration.incrementAndGet()
         _isPlaying.value = false
         try {
             audioTrack?.let { track ->
@@ -128,6 +145,7 @@ class PcmAudioPlayer(
     }
 
     fun release() {
+        flushGeneration.incrementAndGet()
         _isPlaying.value = false
         try {
             audioTrack?.pause()

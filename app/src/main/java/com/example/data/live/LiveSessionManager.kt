@@ -36,9 +36,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - Bridges FirebaseLiveSessionRepository (`gemini-4-live` / `gemini-3.8-live` native audio)
  * - Executes Gemini Live Tool Calls (`scroll_screen`, `swipe_screen`, `tap_screen`, `press_back`,
  *   `start_read_all`, `stop_read_all`, `capture_fresh_screenshot`, `set_companion_mood`)
+ * - Handles compound typed gestures ("scroll down and read the top reply") deterministically in 1 turn
  * - Manages Companion Persona & Emotional expression (Best Friend, Coach, Calm, Custom)
  * - Streams battery-smart on-demand screenshots or continuous MediaProjection frames
- * - Persists transcripts cleanly to offline Room storage
  */
 class LiveSessionManager(
     private val aiRepository: AiRepository,
@@ -131,16 +131,11 @@ class LiveSessionManager(
                     flushUserTranscript()
                     return
                 }
+                // Let Gemini Live's native tool calls handle spoken gestures & Read-All without double-firing.
                 if (currentHeard.endsWith(".") || currentHeard.endsWith("?") || currentHeard.endsWith("!")) {
-                    val lower = currentHeard.lowercase()
                     flushUserTranscript()
-                    inferMoodFromUserText(lower)
+                    inferMoodFromUserText(currentHeard)
                     detectAndApplyPersonaSwitch(currentHeard)
-                    if (isReadAllCommand(lower)) {
-                        startAutoRead()
-                    } else {
-                        handleDirectGestureCommand(lower, silentIfNone = true)
-                    }
                 }
             }
 
@@ -307,7 +302,7 @@ class LiveSessionManager(
                             name = call.name,
                             result = mapOf(
                                 "status" to "started_read_all_loop",
-                                "instruction" to "Give a quick 2-4 word confirmation (e.g. 'Starting now'); the Read-All loop will send page 1 immediately."
+                                "instruction" to "Give a quick 2-4 word confirmation (e.g. 'On it!'); the Read-All loop will send page 1 immediately."
                             )
                         )
                     }
@@ -475,7 +470,7 @@ class LiveSessionManager(
                     recordFrameTelemetryOnly(outcome.frame, sessionId)
                 }
                 aiRepository.sendScreenFrame(outcome.frame.jpegBytes, outcome.frame.width, outcome.frame.height)
-                delay(200L)
+                delay(260L)
                 true
             }
             else -> false
@@ -521,10 +516,11 @@ class LiveSessionManager(
         }
     }
 
-    suspend fun ensureConnected(useFallback: Boolean = false): Long {
+    suspend fun ensureConnected(useFallback: Boolean = false, forceReconnect: Boolean = false): Long {
         val current = _snapshot.value
         val existingId = current.activeSessionId
-        if (existingId != null &&
+        if (!forceReconnect &&
+            existingId != null &&
             current.connectionState == SessionConnectionState.CONNECTED &&
             aiRepository.isConnected &&
             !useFallback
@@ -564,7 +560,7 @@ class LiveSessionManager(
                 errMsg.contains("403") ||
                 errMsg.contains("401")
             if (!isConfigOrAuth && !useFallback && prefs.fallbackModel != prefs.primaryModel) {
-                return ensureConnected(useFallback = true)
+                return ensureConnected(useFallback = true, forceReconnect = forceReconnect)
             }
             _snapshot.update {
                 it.copy(
@@ -631,41 +627,86 @@ class LiveSessionManager(
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty()) return
 
-        // 1. Instant local command interception for explicit single-step Stop / exact Read All.
+        // 1. Instant Stop command interception
         if (isStopCommand(prompt)) {
             stopAutoRead(announce = true)
             interruptCurrentTurn(recordInterruption = true)
             return
         }
 
-        if (isReadAllCommand(prompt)) {
-            startAutoRead()
-            return
-        }
-
         scope.launch {
             try {
-                // 2. Direct single-gesture commands (e.g., "scroll down", "go back") run instantly.
-                val gestureLabel = handleDirectGestureCommand(prompt, silentIfNone = false)
-                if (gestureLabel != null) {
-                    _snapshot.update { it.copy(statusNotice = gestureLabel) }
+                // 2. Detect natural mood & persona switch BEFORE Read-All / capture so voice locks immediately!
+                inferMoodFromUserText(prompt)
+                val previousPersona = _snapshot.value.activePersona
+                val switchedPersona = detectAndApplyPersonaSwitch(prompt)
+
+                // 3. Autonomous Read-All loop if user asked to read comments/thread
+                if (isReadAllCommand(prompt)) {
+                    if (switchedPersona != null && switchedPersona != previousPersona && aiRepository.isConnected) {
+                        ensureConnected(useFallback = _snapshot.value.isUsingFallback, forceReconnect = true)
+                    }
+                    startAutoRead()
                     return@launch
                 }
 
-                // 3. Stop any ongoing Read-All loop when user sends a fresh question.
+                // 4. Direct single-gesture commands ("scroll down", "can you scroll up", "go back", "swipe left")
+                val pureGestureLabel = handleDirectGestureCommand(prompt, silentIfNone = false)
+                if (pureGestureLabel != null) {
+                    _snapshot.update { it.copy(statusNotice = pureGestureLabel) }
+                    return@launch
+                }
+
+                // 5. Stop any ongoing Read-All loop when user sends a fresh question
                 stopAutoRead(announce = false)
 
-                // 4. Instant barge-in flush before starting the new turn.
+                // 6. Instant barge-in flush before starting the new turn
                 interruptCurrentTurn(recordInterruption = true)
 
-                // 5. Update mood & persona dynamically from natural prompt phrasing (e.g., "act like my best friend").
-                inferMoodFromUserText(prompt)
-                val switchedPersona = detectAndApplyPersonaSwitch(prompt)
+                // 7. Reconnect Live WebSocket cleanly if persona shifted mid-session so systemInstruction updates
+                val shouldRefreshSocket = switchedPersona != null &&
+                    switchedPersona != previousPersona &&
+                    aiRepository.isConnected
+                val sessionId = ensureConnected(
+                    useFallback = _snapshot.value.isUsingFallback,
+                    forceReconnect = shouldRefreshSocket
+                )
 
-                val sessionId = ensureConnected(useFallback = _snapshot.value.isUsingFallback)
-
-                // 6. Battery-smart on-demand screenshot: snap ONE clean frame only when user submits!
+                // 8. Compound gesture pre-action ("scroll down and read the top reply")
                 val prefs = _settings.value
+                val preActionOutcome = executeLeadingCompoundGestureIfAny(prompt, prefs)
+                if (preActionOutcome is PreActionOutcome.AccessibilityMissing) {
+                    val helpMsg = "Screen Control is off, so I can't scroll or swipe yet. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings)."
+                    sessionRepository.appendMessage(
+                        ChatMessage(
+                            sessionId = sessionId,
+                            role = MessageRole.USER,
+                            content = prompt,
+                            modelId = _snapshot.value.activeModel.id,
+                            frameCountAtTurn = _snapshot.value.frameTelemetry.framesSent
+                        )
+                    )
+                    sessionRepository.appendMessage(
+                        ChatMessage(
+                            sessionId = sessionId,
+                            role = MessageRole.SYSTEM,
+                            content = helpMsg,
+                            modelId = _snapshot.value.activeModel.id,
+                            frameCountAtTurn = _snapshot.value.frameTelemetry.framesSent
+                        )
+                    )
+                    _snapshot.update {
+                        it.copy(
+                            isGenerating = false,
+                            streamingDraft = "",
+                            lastAssistantReply = helpMsg,
+                            statusNotice = "Enable Screen Control (Accessibility) to scroll & snap."
+                        )
+                    }
+                    return@launch
+                }
+
+                // 9. Capture one clean screenshot on demand (only when needed & battery-smart)
                 var capturedFrame: CapturedFrame? = null
                 var capturedNotice: String? = null
                 var noSnapshotContextNote: String? = null
@@ -676,7 +717,12 @@ class LiveSessionManager(
                         is CaptureOutcome.Success -> {
                             capturedFrame = outcome.frame
                             recordFrameTelemetryOnly(outcome.frame, sessionId)
-                            capturedNotice = "Snapshot attached (${String.format("%.1f", outcome.frame.jpegBytes.size / 1024f)} KB) · battery saved."
+                            val actionTag = (preActionOutcome as? PreActionOutcome.Executed)?.actionLabel
+                            capturedNotice = if (actionTag != null) {
+                                "$actionTag & snapped fresh screen (${String.format("%.1f", outcome.frame.jpegBytes.size / 1024f)} KB)."
+                            } else {
+                                "Snapshot attached (${String.format("%.1f", outcome.frame.jpegBytes.size / 1024f)} KB) · battery saved."
+                            }
                         }
                         is CaptureOutcome.Unavailable -> {
                             if (looksLikeScreenQuery(prompt)) {
@@ -709,9 +755,8 @@ class LiveSessionManager(
                                 }
                                 return@launch
                             } else {
-                                // Pure chat / emotional prompt works seamlessly even when Screen Control is off!
                                 noSnapshotContextNote = "[System context: Screen Control is currently OFF so no screenshot is attached. Respond warmly and directly to the user's conversation or emotional request.]"
-                                capturedNotice = switchedPersona?.let { "Switched to ${it.shortLabel} mode." }
+                                capturedNotice = switchedPersona?.let { "${it.title} active — chatting without screen capture." }
                                     ?: "Chatting without screenshot (Screen Control is off)."
                             }
                         }
@@ -771,9 +816,23 @@ class LiveSessionManager(
                     )
                 }
 
+                val recentContextHint = if (shouldRefreshSocket && _snapshot.value.messages.isNotEmpty()) {
+                    val lastSnippet = _snapshot.value.messages.takeLast(2)
+                        .joinToString(" | ") { "${it.role.name}: ${it.content.take(90)}" }
+                    "[Recent chat context before persona shift: $lastSnippet] "
+                } else {
+                    ""
+                }
+
                 val promptToModel = buildString {
+                    if (recentContextHint.isNotEmpty()) {
+                        append(recentContextHint)
+                    }
                     if (switchedPersona != null) {
-                        append("[Persona Update: Immediately adopt ${switchedPersona.title} (${switchedPersona.subtitle}) and express genuine emotion in your voice, including laughter, warmth, sadness, or hype as fits the moment.] ")
+                        append("[Persona Active: You are now ${switchedPersona.title} (${switchedPersona.subtitle}). Express genuine emotion vocally — laughter, sadness, warmth, or excitement — naturally.] ")
+                    }
+                    if (preActionOutcome is PreActionOutcome.Executed) {
+                        append("[App already executed '${preActionOutcome.actionLabel}' for the user. This screenshot shows the NEW screen AFTER that gesture.] ")
                     }
                     if (noSnapshotContextNote != null) {
                         append(noSnapshotContextNote).append(' ')
@@ -908,10 +967,16 @@ class LiveSessionManager(
 
                     recordFrameTelemetryOnly(frame, sessionId)
 
-                    val prompt = if (page == 1) {
-                        "Read aloud ALL visible comments or content on this screenshot carefully in order, without skipping any. Do NOT call scroll_screen or start_read_all during this turn because the app handles scrolling automatically after you finish. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
+                    val personaFlavor = if (prefs.companionPersona != CompanionPersona.ASSISTANT) {
+                        "Keep your natural ${prefs.companionPersona.shortLabel} warmth and expressiveness as you read. "
                     } else {
-                        "I scrolled down with ~${prefs.scrollOverlapPercent}% overlap so nothing is skipped. Read ONLY the NEW comments or content below where you stopped last time. Do NOT repeat content already read (last read snippet: \"${lastSnippet.takeLast(140)}\"). Do NOT call scroll_screen during this turn. Skip UI buttons and ads. If the end of the thread is reached, end with $END_MARKER."
+                        ""
+                    }
+
+                    val prompt = if (page == 1) {
+                        "${personaFlavor}Read aloud ALL visible comments or content on this screenshot carefully in order, without skipping any. Do NOT call scroll_screen or start_read_all during this turn because the app scrolls automatically after you finish. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
+                    } else {
+                        "${personaFlavor}I scrolled down with ~${prefs.scrollOverlapPercent}% overlap so nothing is skipped. Read ONLY the NEW comments or content below where you stopped last time. Do NOT repeat content already read (last read snippet: \"${lastSnippet.takeLast(140)}\"). Do NOT call scroll_screen during this turn. Skip UI buttons and ads. If the end of the thread is reached, end with $END_MARKER."
                     }
 
                     _snapshot.update {
@@ -936,6 +1001,8 @@ class LiveSessionManager(
                         delay(150L)
                         waitMs += 150L
                     }
+                    // Brief settle buffer so the final spoken word finishes before scrolling.
+                    delay(220L)
 
                     if (reply.contains(END_MARKER)) {
                         _snapshot.update {
@@ -1022,6 +1089,45 @@ class LiveSessionManager(
         data object Unavailable : CaptureOutcome
     }
 
+    private sealed interface PreActionOutcome {
+        data object None : PreActionOutcome
+        data object AccessibilityMissing : PreActionOutcome
+        data class Executed(val actionLabel: String) : PreActionOutcome
+    }
+
+    private suspend fun executeLeadingCompoundGestureIfAny(
+        prompt: String,
+        prefs: AppSettings
+    ): PreActionOutcome {
+        val lower = prompt.trim().lowercase()
+        val hasConnector = " and " in lower || " then " in lower || ", " in lower
+        if (!hasConnector) return PreActionOutcome.None
+
+        val head = lower.substringBefore(" and ").substringBefore(" then ").substringBefore(", ").trim()
+        val overlap = prefs.scrollOverlapPercent
+
+        val action: Pair<String, suspend (ScreenPulseAccessibilityService) -> Boolean>? = when {
+            "scroll down" in head || "page down" in head ->
+                "Scrolled down" to { s -> s.scrollDown(overlap) }
+            "scroll up" in head || "page up" in head ->
+                "Scrolled up" to { s -> s.scrollUp(overlap) }
+            "swipe left" in head || "next photo" in head || "next slide" in head ->
+                "Swiped left" to { s -> s.swipeLeft() }
+            "swipe right" in head || "previous photo" in head ->
+                "Swiped right" to { s -> s.swipeRight() }
+            "go back" in head || head == "back" || "press back" in head ->
+                "Pressed Back" to { s -> s.performBack() }
+            else -> null
+        }
+
+        if (action == null) return PreActionOutcome.None
+        val service = ScreenPulseAccessibilityService.instance ?: return PreActionOutcome.AccessibilityMissing
+        val ok = action.second(service)
+        if (!ok) return PreActionOutcome.None
+        delay(720L)
+        return PreActionOutcome.Executed(action.first)
+    }
+
     private suspend fun captureBestSingleFrame(prefs: AppSettings): CaptureOutcome {
         val service = ScreenPulseAccessibilityService.instance
         if (service != null) {
@@ -1069,16 +1175,21 @@ class LiveSessionManager(
         raw: String,
         silentIfNone: Boolean
     ): String? {
-        val lower = raw.trim().lowercase().trimEnd('.', '!', '?')
+        val lower = raw.trim().lowercase()
+            .removePrefix("please ")
+            .removePrefix("can you ")
+            .removePrefix("could you ")
+            .trim()
+            .trimEnd('.', '!', '?')
         val service = ScreenPulseAccessibilityService.instance
         val overlap = _settings.value.scrollOverlapPercent
 
         val isExactSingleGesture = lower in setOf(
-            "scroll", "scroll down", "scroll down a bit", "next page", "page down",
-            "scroll up", "scroll up a bit", "go up", "previous page", "page up",
-            "swipe left", "next tab",
-            "swipe right", "previous tab",
-            "go back", "back"
+            "scroll", "scroll down", "scroll down a bit", "scroll down a little", "next page", "page down",
+            "scroll up", "scroll up a bit", "scroll up a little", "go up", "previous page", "page up",
+            "swipe left", "next tab", "next photo", "next slide",
+            "swipe right", "previous tab", "previous photo",
+            "go back", "back", "press back"
         )
         if (!isExactSingleGesture) return null
         if (service == null) {
@@ -1090,19 +1201,19 @@ class LiveSessionManager(
         }
 
         return when (lower) {
-            "scroll", "scroll down", "scroll down a bit", "next page", "page down" -> {
+            "scroll", "scroll down", "scroll down a bit", "scroll down a little", "next page", "page down" -> {
                 if (service.scrollDown(overlap)) "Scrolled down ($overlap% overlap)." else "Scroll down failed."
             }
-            "scroll up", "scroll up a bit", "go up", "previous page", "page up" -> {
+            "scroll up", "scroll up a bit", "scroll up a little", "go up", "previous page", "page up" -> {
                 if (service.scrollUp(overlap)) "Scrolled up ($overlap% overlap)." else "Scroll up failed."
             }
-            "swipe left", "next tab" -> {
+            "swipe left", "next tab", "next photo", "next slide" -> {
                 if (service.swipeLeft()) "Swiped left." else "Swipe left failed."
             }
-            "swipe right", "previous tab" -> {
+            "swipe right", "previous tab", "previous photo" -> {
                 if (service.swipeRight()) "Swiped right." else "Swipe right failed."
             }
-            "go back", "back" -> {
+            "go back", "back", "press back" -> {
                 if (service.performBack()) "Pressed Back." else "Back action failed."
             }
             else -> null
@@ -1119,20 +1230,22 @@ class LiveSessionManager(
 
     private fun isReadAllCommand(text: String): Boolean {
         val lower = text.trim().lowercase().trimEnd('.', '!', '?')
-        return lower in setOf(
+        if (lower.startsWith("did you ") || lower.startsWith("have you ")) return false
+        return listOf(
             "read all",
             "read all comments",
-            "read all comments on this post",
-            "read comments",
-            "read the comments",
+            "read all the comments",
             "read every comment",
+            "read all replies",
+            "read the comments",
             "keep reading",
             "scroll and read",
             "read and scroll",
             "auto read",
             "read this whole post",
-            "read the whole post"
-        )
+            "read the whole post",
+            "read from top to bottom"
+        ).any { it in lower }
     }
 
     private fun looksLikeScreenQuery(prompt: String): Boolean {
@@ -1344,7 +1457,7 @@ class LiveSessionManager(
             val backoffMs = (350L * attempts).coerceAtMost(1800L)
             delay(backoffMs)
             runCatching {
-                ensureConnected(useFallback = useFallbackModel)
+                ensureConnected(useFallback = useFallbackModel, forceReconnect = true)
             }.onSuccess {
                 val activeModel = _snapshot.value.activeModel
                 val activePersona = _snapshot.value.activePersona

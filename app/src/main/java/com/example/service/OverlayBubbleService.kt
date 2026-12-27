@@ -43,6 +43,7 @@ import com.example.R
 import com.example.ScreenPulseApp
 import com.example.data.live.LiveSessionManager
 import com.example.data.model.CaptureStatus
+import com.example.data.model.EmotionMood
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -671,9 +672,10 @@ class OverlayBubbleService : Service() {
                 (bubbleDot?.background as? GradientDrawable)?.setColor(dotColor)
 
                 if (isSheetExpanded) {
+                    val moodTag = if (snap.currentMood != EmotionMood.NEUTRAL) " · ${snap.currentMood.label}" else ""
                     sheetStatusText?.text = when {
                         snap.isAutoReading -> "Reading page #${snap.autoReadPageIndex} · tap Stop"
-                        else -> "${snap.activePersona.shortLabel} (${snap.currentMood.label}) · ${prefs.captureMode.shortLabel}"
+                        else -> "${snap.activePersona.shortLabel}$moodTag · ${prefs.captureMode.shortLabel}"
                     }
                     sheetModeNotice?.text = when {
                         snap.isAutoReading && snap.autoReadStatus.isNotBlank() -> snap.autoReadStatus
@@ -721,10 +723,11 @@ class OverlayBubbleService : Service() {
     private fun renderLatestSnapshot() {
         val snap = sessionManager.snapshot.value
         val prefs = sessionManager.settings.value
+        val moodTag = if (snap.currentMood != EmotionMood.NEUTRAL) " · ${snap.currentMood.label}" else ""
         sheetStatusText?.text = if (snap.isAutoReading) {
             "Reading page #${snap.autoReadPageIndex} · tap Stop"
         } else {
-            "${snap.activePersona.shortLabel} (${snap.currentMood.label}) · ${prefs.captureMode.shortLabel}"
+            "${snap.activePersona.shortLabel}$moodTag · ${prefs.captureMode.shortLabel}"
         }
         sheetModeNotice?.text = when {
             !snap.statusNotice.isNullOrBlank() -> snap.statusNotice

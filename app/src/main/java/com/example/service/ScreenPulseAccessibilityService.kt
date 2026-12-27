@@ -10,7 +10,6 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.os.Build
-import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -27,15 +26,12 @@ import kotlin.math.roundToInt
 
 /**
  * Optional, strictly user-initiated AccessibilityService that provides:
- * 1. Battery-smart one-shot screenshots (API 30+) only when the user submits a prompt, Read-All step, or AI tool request.
+ * 1. Battery-smart one-shot screenshots (API 30+) only when the user submits a prompt or Read-All step.
  * 2. Smooth overlapping scroll, swipe, tap, and back gestures via dispatchGesture().
  *
  * Least-privilege: canRetrieveWindowContent is false — no passwords or raw text trees are ever scraped.
  */
 class ScreenPulseAccessibilityService : AccessibilityService() {
-
-    @Volatile
-    private var lastScreenshotElapsedMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -69,10 +65,13 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    @Volatile
+    private var lastScreenshotTimestampMs: Long = 0L
+
     /**
      * Captures a single compressed screenshot on demand (Android 11 / API 30+).
-     * Proactively respects Android's minimum screenshot interval before hiding the overlay,
-     * and hides our own bubble/sheet briefly so it never blocks the screen.
+     * Proactively waits out Android's screenshot interval BEFORE hiding the overlay,
+     * and hides our overlay bubble/sheet so it never blocks the screen.
      */
     suspend fun captureCleanScreenshot(
         maxWidth: Int,
@@ -88,9 +87,9 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             )
         }
 
-        // Wait out Android's ~950ms takeScreenshot throttle BEFORE hiding our UI so the overlay never flickers.
-        val sinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
-        if (lastScreenshotElapsedMs > 0L && sinceLast in 0L until MIN_SCREENSHOT_INTERVAL_MS) {
+        // Wait out Android's ~1s minimum screenshot interval while bubble is still visible.
+        val sinceLast = System.currentTimeMillis() - lastScreenshotTimestampMs
+        if (lastScreenshotTimestampMs > 0L && sinceLast in 0L until MIN_SCREENSHOT_INTERVAL_MS) {
             delay(MIN_SCREENSHOT_INTERVAL_MS - sinceLast)
         }
 
@@ -101,14 +100,14 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
                     overlaySetter(false)
                 }
                 // Let WindowManager/SurfaceFlinger commit clean frames without our overlay.
-                delay(210L)
+                delay(220L)
             }
 
             val firstResult = takeScreenshotApi30()
             val rawBitmap = if (firstResult.isFailure && retryOnThrottle) {
                 val msg = firstResult.exceptionOrNull()?.message.orEmpty()
                 if (msg.contains("interval", ignoreCase = true) || msg.contains("code=3")) {
-                    delay(1020L)
+                    delay(650L)
                     takeScreenshotApi30().getOrThrow()
                 } else {
                     firstResult.getOrThrow()
@@ -116,7 +115,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             } else {
                 firstResult.getOrThrow()
             }
-            lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
+            lastScreenshotTimestampMs = System.currentTimeMillis()
 
             // Restore our overlay right away before JPEG compression so the UI feels instant.
             if (overlaySetter != null) {
@@ -219,16 +218,15 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             source
         }
 
-        // Bulk pixel read for ultra-fast 16×16 luminance grid (bottom-of-page detection).
+        // Compute tiny 16×16 luminance grid via bulk getPixels() for fast bottom detection.
         val gridThumb = Bitmap.createScaledBitmap(scaled, GRID_SIZE, GRID_SIZE, true)
-        val rawPixels = IntArray(GRID_SIZE * GRID_SIZE)
-        gridThumb.getPixels(rawPixels, 0, GRID_SIZE, 0, 0, GRID_SIZE, GRID_SIZE)
+        val totalPixels = GRID_SIZE * GRID_SIZE
+        val argbPixels = IntArray(totalPixels)
+        gridThumb.getPixels(argbPixels, 0, GRID_SIZE, 0, 0, GRID_SIZE, GRID_SIZE)
         gridThumb.recycle()
-
-        val luminanceGrid = IntArray(GRID_SIZE * GRID_SIZE)
-        for (i in rawPixels.indices) {
-            val px = rawPixels[i]
-            luminanceGrid[i] = (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
+        val luminanceGrid = IntArray(totalPixels) { idx ->
+            val px = argbPixels[idx]
+            (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
         }
 
         val out = ByteArrayOutputStream()
@@ -247,12 +245,12 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Scrolls down cleanly within the safe scrollable zone (avoiding bottom nav bars & top app bars)
-     * with deliberate overlap so content like Reddit comments is never skipped.
+     * Scrolls down with deliberate overlap so content like Reddit comments is never skipped.
+     * Avoids bottom navigation/gesture-bar zones so scrolls work cleanly across apps.
      */
-    suspend fun scrollDown(overlapPercent: Int = 32, durationMs: Long = 480L): Boolean {
+    suspend fun scrollDown(overlapPercent: Int = 32, durationMs: Long = 520L): Boolean {
         val (w, h) = displaySize()
-        val usableFraction = 0.62f
+        val usableFraction = 0.68f
         val scrollFraction = usableFraction * (1f - overlapPercent.coerceIn(15, 55) / 100f)
         val startX = w * 0.50f
         val startY = h * 0.78f
@@ -260,23 +258,23 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
         return performSwipe(startX, startY, startX, endY, durationMs)
     }
 
-    suspend fun scrollUp(overlapPercent: Int = 32, durationMs: Long = 480L): Boolean {
+    suspend fun scrollUp(overlapPercent: Int = 32, durationMs: Long = 520L): Boolean {
         val (w, h) = displaySize()
-        val usableFraction = 0.62f
+        val usableFraction = 0.68f
         val scrollFraction = usableFraction * (1f - overlapPercent.coerceIn(15, 55) / 100f)
         val startX = w * 0.50f
-        val startY = h * 0.28f
+        val startY = h * 0.22f
         val endY = (startY + h * scrollFraction).coerceAtMost(h * 0.84f)
         return performSwipe(startX, startY, startX, endY, durationMs)
     }
 
-    suspend fun swipeLeft(durationMs: Long = 340L): Boolean {
+    suspend fun swipeLeft(durationMs: Long = 360L): Boolean {
         val (w, h) = displaySize()
         val y = h * 0.50f
         return performSwipe(w * 0.82f, y, w * 0.18f, y, durationMs)
     }
 
-    suspend fun swipeRight(durationMs: Long = 340L): Boolean {
+    suspend fun swipeRight(durationMs: Long = 360L): Boolean {
         val (w, h) = displaySize()
         val y = h * 0.50f
         return performSwipe(w * 0.18f, y, w * 0.82f, y, durationMs)
@@ -311,6 +309,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {
+        val overlaySetter = ScreenControlBridge.overlayVisibilitySetter
         return try {
             val completed = withTimeoutOrNull(2500L) {
                 suspendCancellableCoroutine { cont ->
@@ -332,7 +331,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
                     }
                 }
             } ?: false
-            if (!completed) {
+            if (!completed && overlaySetter != null) {
                 Log.w(TAG, "Gesture did not complete cleanly.")
             }
             completed

@@ -110,13 +110,13 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.kotlinx.serialization.json)
 
   // Firebase AI Logic & App Check (no client API key required)
   implementation(platform(libs.firebase.bom))
   implementation(libs.firebase.ai)
   implementation(libs.firebase.appcheck.recaptcha)
   implementation(libs.firebase.appcheck.debug)
-  implementation(libs.kotlinx.serialization.json)
 
   // Unused template libraries commented out to keep APK size small and CI builds fast:
   // implementation(libs.accompanist.permissions)

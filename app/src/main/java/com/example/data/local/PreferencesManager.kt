@@ -24,9 +24,6 @@ class PreferencesManager(private val context: Context) {
     private object Keys {
         val PRIMARY_MODEL = stringPreferencesKey("primary_model")
         val FALLBACK_MODEL = stringPreferencesKey("fallback_model")
-        val COMPANION_PERSONA = stringPreferencesKey("companion_persona")
-        val EXPRESSIVE_VOICE = booleanPreferencesKey("expressive_voice")
-        val CUSTOM_PERSONA_PROMPT = stringPreferencesKey("custom_persona_prompt")
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
         val SCROLL_OVERLAP_PCT = intPreferencesKey("scroll_overlap_pct")
         val HIDE_OVERLAY_CAPTURE = booleanPreferencesKey("hide_overlay_capture")
@@ -40,6 +37,9 @@ class PreferencesManager(private val context: Context) {
         val AUTO_BUBBLE = booleanPreferencesKey("auto_bubble_on_leave")
         val INCLUDE_TRANSCRIPTS = booleanPreferencesKey("include_transcripts")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val COMPANION_PERSONA = stringPreferencesKey("companion_persona")
+        val EXPRESSIVE_VOICE = booleanPreferencesKey("expressive_voice")
+        val CUSTOM_PERSONA_PROMPT = stringPreferencesKey("custom_persona_prompt")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -50,11 +50,6 @@ class PreferencesManager(private val context: Context) {
             fallbackModel = LiveModelOption.fromId(
                 prefs[Keys.FALLBACK_MODEL] ?: LiveModelOption.GEMINI_3_8_LIVE.id
             ),
-            companionPersona = runCatching {
-                CompanionPersona.valueOf(prefs[Keys.COMPANION_PERSONA] ?: CompanionPersona.ASSISTANT.name)
-            }.getOrDefault(CompanionPersona.ASSISTANT),
-            expressiveVoiceEnabled = prefs[Keys.EXPRESSIVE_VOICE] ?: true,
-            customPersonaPrompt = prefs[Keys.CUSTOM_PERSONA_PROMPT].orEmpty(),
             captureMode = runCatching {
                 CaptureMode.valueOf(prefs[Keys.CAPTURE_MODE] ?: CaptureMode.ON_DEMAND.name)
             }.getOrDefault(CaptureMode.ON_DEMAND),
@@ -71,7 +66,12 @@ class PreferencesManager(private val context: Context) {
             includeTranscripts = prefs[Keys.INCLUDE_TRANSCRIPTS] ?: true,
             themeMode = runCatching {
                 ThemeMode.valueOf(prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name)
-            }.getOrDefault(ThemeMode.DARK)
+            }.getOrDefault(ThemeMode.DARK),
+            companionPersona = runCatching {
+                CompanionPersona.valueOf(prefs[Keys.COMPANION_PERSONA] ?: CompanionPersona.ASSISTANT.name)
+            }.getOrDefault(CompanionPersona.ASSISTANT),
+            expressiveVoiceEnabled = prefs[Keys.EXPRESSIVE_VOICE] ?: true,
+            customPersonaPrompt = prefs[Keys.CUSTOM_PERSONA_PROMPT] ?: ""
         )
     }
 
@@ -81,23 +81,6 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setFallbackModel(model: LiveModelOption) {
         context.dataStore.edit { it[Keys.FALLBACK_MODEL] = model.id }
-    }
-
-    suspend fun setCompanionPersona(persona: CompanionPersona, customPrompt: String? = null) {
-        context.dataStore.edit {
-            it[Keys.COMPANION_PERSONA] = persona.name
-            if (customPrompt != null) {
-                it[Keys.CUSTOM_PERSONA_PROMPT] = customPrompt
-            }
-        }
-    }
-
-    suspend fun setExpressiveVoiceEnabled(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.EXPRESSIVE_VOICE] = enabled }
-    }
-
-    suspend fun setCustomPersonaPrompt(prompt: String) {
-        context.dataStore.edit { it[Keys.CUSTOM_PERSONA_PROMPT] = prompt }
     }
 
     suspend fun setFrameRateFps(fps: Float) {
@@ -150,5 +133,18 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setHideOverlayDuringCapture(enabled: Boolean) {
         context.dataStore.edit { it[Keys.HIDE_OVERLAY_CAPTURE] = enabled }
+    }
+
+    suspend fun setCompanionPersona(persona: CompanionPersona, customPrompt: String? = null) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.COMPANION_PERSONA] = persona.name
+            if (customPrompt != null) {
+                prefs[Keys.CUSTOM_PERSONA_PROMPT] = customPrompt.trim()
+            }
+        }
+    }
+
+    suspend fun setExpressiveVoiceEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EXPRESSIVE_VOICE] = enabled }
     }
 }
