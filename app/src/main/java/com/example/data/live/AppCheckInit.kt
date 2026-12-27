@@ -51,7 +51,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             } else {
                 val existing = prefs.getString(DEBUG_SECRET_KEY, null)
                 if (existing.isNullOrBlank()) {
-                    // Generate and persist a single UUID synchronously so standalone devices can copy and allow-list it.
+                    // Generate and persist a single UUID synchronously so standalone devices can copy or replace it.
                     prefs.edit()
                         .putString(DEBUG_SECRET_KEY, UUID.randomUUID().toString())
                         .commit()
@@ -92,7 +92,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
 /**
  * Reads the active debug App Check secret so a user sideloading a debug APK on a personal device
- * can copy and allow-list it in Firebase App Check without needing ADB or Logcat.
+ * can inspect, copy, or replace it in Firebase App Check without needing ADB or Logcat.
  * Always returns null in release builds.
  */
 fun readAppCheckDebugToken(context: Context): String? {
@@ -105,4 +105,45 @@ fun readAppCheckDebugToken(context: Context): String? {
         )
         prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
     }.getOrNull()
+}
+
+/**
+ * Saves an already-defined debug token from Firebase Console into the device's App Check debug store
+ * synchronously (.commit()) and refreshes DebugAppCheckProviderFactory immediately.
+ * Only active in debug builds.
+ */
+fun saveAppCheckDebugToken(context: Context, rawToken: String): Result<String> {
+    if (!BuildConfig.DEBUG) {
+        return Result.failure(IllegalStateException("Debug tokens can only be set in debug builds."))
+    }
+    val cleaned = rawToken.trim()
+    if (cleaned.length < 8 || cleaned.any { it.isWhitespace() }) {
+        return Result.failure(IllegalArgumentException("Enter a valid Firebase App Check debug token (UUID without spaces)."))
+    }
+    return runCatching {
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val app = FirebaseApp.getInstance()
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX${app.persistenceKey}",
+            Context.MODE_PRIVATE
+        )
+        val committed = prefs.edit()
+            .putString(DEBUG_SECRET_KEY, cleaned)
+            .commit()
+        check(committed) { "Unable to persist debug token synchronously." }
+        FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+            DebugAppCheckProviderFactory.getInstance()
+        )
+        Log.d(TAG, "Custom Firebase App Check debug token saved and activated.")
+        cleaned
+    }
+}
+
+/**
+ * Generates a fresh random UUID debug token synchronously and activates it.
+ */
+fun resetAppCheckDebugToken(context: Context): Result<String> {
+    return saveAppCheckDebugToken(context, UUID.randomUUID().toString())
 }

@@ -86,6 +86,8 @@ import com.example.data.model.AppSettings
 import com.example.data.model.CaptureMode
 import com.example.data.model.CaptureStatus
 import com.example.data.model.ChatMessage
+import com.example.data.model.CompanionPersona
+import com.example.data.model.EmotionMood
 import com.example.data.model.LiveModelOption
 import com.example.data.model.LiveSessionSnapshot
 import com.example.data.model.MessageRole
@@ -105,9 +107,9 @@ import java.util.Locale
 
 private val quickPrompts = listOf(
     "Read all comments",
-    "Summarize what's on my screen",
-    "Explain the error shown here",
-    "Scroll down"
+    "Scroll down and read top reply",
+    "Act like my best friend",
+    "Summarize what's on my screen"
 )
 
 @Composable
@@ -130,6 +132,7 @@ fun LiveStudioScreen(
     onInterrupt: () -> Unit,
     onReconnect: () -> Unit,
     onSwitchModel: (LiveModelOption) -> Unit,
+    onSwitchPersona: (CompanionPersona) -> Unit,
     onNewSession: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onReplayVoice: (String) -> Unit,
@@ -302,9 +305,51 @@ fun LiveStudioScreen(
                                 contentColor = MaterialTheme.colorScheme.secondary
                             )
                         }
+
+                        if (settings.expressiveVoiceEnabled || snapshot.activePersona != CompanionPersona.ASSISTANT) {
+                            val moodColor = when (snapshot.currentMood) {
+                                EmotionMood.LAUGHING, EmotionMood.EXCITED -> LiveEmerald
+                                EmotionMood.SAD, EmotionMood.EMPATHETIC -> MaterialTheme.colorScheme.secondary
+                                EmotionMood.CALM, EmotionMood.WARM -> MaterialTheme.colorScheme.primary
+                                EmotionMood.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            StatusPill(
+                                label = "${snapshot.activePersona.shortLabel} · ${snapshot.currentMood.label}",
+                                dotColor = moodColor,
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = moodColor
+                            )
+                        }
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Companion Persona Switcher (one-tap switch between Assistant, Best Friend, Hype Coach, Calm)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CompanionPersona.entries.filter { it != CompanionPersona.CUSTOM }.forEach { persona ->
+                            val selected = snapshot.activePersona == persona
+                            androidx.compose.material3.FilterChip(
+                                selected = selected,
+                                onClick = { onSwitchPersona(persona) },
+                                label = {
+                                    Text(
+                                        text = persona.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.testTag("persona_chip_${persona.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
 
                     // Capture Mode Switcher: Battery-Smart Snapshot vs Continuous Live Video
                     Row(

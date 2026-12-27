@@ -673,7 +673,7 @@ class OverlayBubbleService : Service() {
                 if (isSheetExpanded) {
                     sheetStatusText?.text = when {
                         snap.isAutoReading -> "Reading page #${snap.autoReadPageIndex} · tap Stop"
-                        else -> "${snap.activeModel.id} · ${prefs.captureMode.shortLabel}"
+                        else -> "${snap.activePersona.shortLabel} (${snap.currentMood.label}) · ${prefs.captureMode.shortLabel}"
                     }
                     sheetModeNotice?.text = when {
                         snap.isAutoReading && snap.autoReadStatus.isNotBlank() -> snap.autoReadStatus
@@ -724,7 +724,7 @@ class OverlayBubbleService : Service() {
         sheetStatusText?.text = if (snap.isAutoReading) {
             "Reading page #${snap.autoReadPageIndex} · tap Stop"
         } else {
-            "${snap.activeModel.id} · ${prefs.captureMode.shortLabel}"
+            "${snap.activePersona.shortLabel} (${snap.currentMood.label}) · ${prefs.captureMode.shortLabel}"
         }
         sheetModeNotice?.text = when {
             !snap.statusNotice.isNullOrBlank() -> snap.statusNotice

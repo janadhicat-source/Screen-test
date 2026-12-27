@@ -116,6 +116,7 @@ dependencies {
   implementation(libs.firebase.ai)
   implementation(libs.firebase.appcheck.recaptcha)
   implementation(libs.firebase.appcheck.debug)
+  implementation(libs.kotlinx.serialization.json)
 
   // Unused template libraries commented out to keep APK size small and CI builds fast:
   // implementation(libs.accompanist.permissions)

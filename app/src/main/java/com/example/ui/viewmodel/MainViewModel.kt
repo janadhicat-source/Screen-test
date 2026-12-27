@@ -9,6 +9,7 @@ import com.example.data.local.SessionRepository
 import com.example.data.model.AppSettings
 import com.example.data.model.CaptureMode
 import com.example.data.model.ChatMessage
+import com.example.data.model.CompanionPersona
 import com.example.data.model.LiveModelOption
 import com.example.data.model.LiveSessionSnapshot
 import com.example.data.model.SessionSummary
@@ -92,6 +93,11 @@ class MainViewModel(
     fun replayVoice(text: String) = sessionManager.replayMessageVoice(text)
     fun dismissNotice() = sessionManager.dismissNotice()
     fun switchPrimaryModel(model: LiveModelOption) = sessionManager.switchPrimaryModel(model)
+    fun switchPersona(persona: CompanionPersona, customPrompt: String? = null) =
+        sessionManager.switchPersona(persona, customPrompt)
+    fun setExpressiveVoiceEnabled(enabled: Boolean) =
+        sessionManager.setExpressiveVoiceEnabled(enabled)
+    fun onDebugTokenUpdated() = sessionManager.onDebugTokenUpdated()
 
     fun setFallbackModel(model: LiveModelOption) {
         viewModelScope.launch { preferencesManager.setFallbackModel(model) }

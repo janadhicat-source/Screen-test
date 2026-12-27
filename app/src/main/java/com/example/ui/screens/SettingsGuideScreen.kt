@@ -24,6 +24,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -46,6 +48,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -63,8 +66,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.data.live.readAppCheckDebugToken
+import com.example.data.live.resetAppCheckDebugToken
+import com.example.data.live.saveAppCheckDebugToken
 import com.example.data.model.AppSettings
 import com.example.data.model.CaptureMode
+import com.example.data.model.CompanionPersona
 import com.example.data.model.LiveModelOption
 import com.example.data.model.ThemeMode
 import com.example.ui.theme.LiveEmerald
@@ -82,6 +88,8 @@ fun SettingsGuideScreen(
     onRequestAccessibilityPermission: () -> Unit,
     onSetPrimaryModel: (LiveModelOption) -> Unit,
     onSetFallbackModel: (LiveModelOption) -> Unit,
+    onSetPersona: (CompanionPersona) -> Unit,
+    onToggleExpressiveVoice: (Boolean) -> Unit,
     onSetCaptureMode: (CaptureMode) -> Unit,
     onSetScrollOverlap: (Int) -> Unit,
     onToggleHideOverlay: (Boolean) -> Unit,
@@ -94,6 +102,7 @@ fun SettingsGuideScreen(
     onTogglePrivacyShield: () -> Unit,
     onToggleAutoBubble: (Boolean) -> Unit,
     onSetThemeMode: (ThemeMode) -> Unit,
+    onDebugTokenUpdated: () -> Unit,
     onTestFailoverReconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -161,7 +170,56 @@ fun SettingsGuideScreen(
 
             if (BuildConfig.DEBUG) {
                 item {
-                    AppCheckDebugTokenCard()
+                    AppCheckDebugTokenCard(onTokenUpdated = onDebugTokenUpdated)
+                }
+            }
+
+            // Companion Persona & Emotion Voice
+            item {
+                SectionCard(
+                    title = "Companion Persona & Emotion",
+                    icon = Icons.Filled.Favorite
+                ) {
+                    Text(
+                        text = "Voice Personality",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CompanionPersona.entries.filter { it != CompanionPersona.CUSTOM }.forEach { persona ->
+                            FilterChip(
+                                selected = settings.companionPersona == persona,
+                                onClick = { onSetPersona(persona) },
+                                label = {
+                                    Text(
+                                        text = persona.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.testTag("settings_persona_${persona.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = settings.companionPersona.subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SwitchSettingRow(
+                        title = "Expressive emotional voice",
+                        subtitle = "Respond with genuine laughter, sadness, warmth, and empathy in spoken Live audio",
+                        checked = settings.expressiveVoiceEnabled,
+                        onCheckedChange = onToggleExpressiveVoice
+                    )
                 }
             }
 
@@ -661,24 +719,30 @@ private fun ExpandableGuideCard(
 }
 
 @Composable
-private fun AppCheckDebugTokenCard() {
+private fun AppCheckDebugTokenCard(
+    onTokenUpdated: () -> Unit
+) {
     val context = LocalContext.current
-    val debugToken = remember { readAppCheckDebugToken(context) }
+    var activeToken by remember { mutableStateOf(readAppCheckDebugToken(context)) }
+    var customTokenInput by remember { mutableStateOf("") }
     var revealToken by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var isErrorStatus by remember { mutableStateOf(false) }
 
     SectionCard(
         title = "App Check Debug Token",
         icon = Icons.Filled.Key
     ) {
         Text(
-            text = "For sideloaded debug APKs on a personal phone, copy this ID and add it under Firebase App Check → Apps → com.aistudio.screenpulselive.k7m4qx → Manage debug tokens (project: gen-lang-client-0516781796).",
+            text = "Copy this device token into Firebase App Check (app: com.aistudio.screenpulselive.k7m4qx.lwyeuh, project: gen-lang-client-0516781796), OR paste an already-defined debug token from Firebase Console below.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(modifier = Modifier.height(10.dp))
 
-        if (debugToken == null) {
+        val currentToken = activeToken
+        if (currentToken == null) {
             Text(
                 text = "Token unavailable — ensure Firebase initialized cleanly.",
                 style = MaterialTheme.typography.labelSmall,
@@ -698,7 +762,7 @@ private fun AppCheckDebugTokenCard() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (revealToken) debugToken else "•".repeat(16) + debugToken.takeLast(6),
+                        text = if (revealToken) currentToken else "•".repeat(16) + currentToken.takeLast(6),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f)
@@ -714,31 +778,138 @@ private fun AppCheckDebugTokenCard() {
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                    IconButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", currentToken))
+                            copied = true
+                            isErrorStatus = false
+                            statusMessage = "Copied active debug token to clipboard."
+                        },
+                        modifier = Modifier.testTag("copy_debug_token_button")
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Filled.CheckCircle else Icons.Filled.ContentCopy,
+                            contentDescription = "Copy debug token",
+                            tint = if (copied) LiveEmerald else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
+        Text(
+            text = "Use Token from Firebase Console",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+
+        OutlinedTextField(
+            value = customTokenInput,
+            onValueChange = {
+                customTokenInput = it
+                copied = false
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("custom_debug_token_input"),
+            placeholder = {
+                Text(
+                    text = "Paste Firebase debug UUID (e.g. xxxxxxxx-xxxx-…)",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            trailingIcon = {
+                IconButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val pasted = clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                        if (pasted.isNotBlank()) {
+                            customTokenInput = pasted
+                            isErrorStatus = false
+                            statusMessage = "Pasted from clipboard — tap Apply Token."
+                        } else {
+                            isErrorStatus = true
+                            statusMessage = "Clipboard is empty."
+                        }
+                    },
+                    modifier = Modifier.testTag("paste_debug_token_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.ContentPaste,
+                        contentDescription = "Paste debug token from clipboard",
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Button(
                 onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", debugToken))
-                    copied = true
+                    saveAppCheckDebugToken(context, customTokenInput)
+                        .onSuccess { saved ->
+                            activeToken = saved
+                            customTokenInput = ""
+                            copied = false
+                            isErrorStatus = false
+                            statusMessage = "Saved & activated Firebase token! Reconnecting uses it immediately."
+                            onTokenUpdated()
+                        }
+                        .onFailure { err ->
+                            isErrorStatus = true
+                            statusMessage = err.message ?: "Invalid debug token."
+                        }
                 },
+                enabled = customTokenInput.isNotBlank(),
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1.4f)
                     .height(48.dp)
-                    .testTag("copy_debug_token_button"),
+                    .testTag("apply_debug_token_button"),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                Icon(
-                    imageVector = if (copied) Icons.Filled.CheckCircle else Icons.Filled.ContentCopy,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (copied) "Copied Debug Token!" else "Copy Debug Token")
+                Text("Apply Token", maxLines = 1)
             }
+
+            OutlinedButton(
+                onClick = {
+                    resetAppCheckDebugToken(context)
+                        .onSuccess { fresh ->
+                            activeToken = fresh
+                            copied = false
+                            isErrorStatus = false
+                            statusMessage = "Generated new device UUID debug token."
+                            onTokenUpdated()
+                        }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("reset_debug_token_button"),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text("New UUID", maxLines = 1)
+            }
+        }
+
+        statusMessage?.let { msg ->
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isErrorStatus) ShieldAmber else LiveEmerald
+            )
         }
     }
 }

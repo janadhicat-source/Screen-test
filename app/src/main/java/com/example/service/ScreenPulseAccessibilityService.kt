@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -26,12 +27,15 @@ import kotlin.math.roundToInt
 
 /**
  * Optional, strictly user-initiated AccessibilityService that provides:
- * 1. Battery-smart one-shot screenshots (API 30+) only when the user submits a prompt or Read-All step.
+ * 1. Battery-smart one-shot screenshots (API 30+) only when the user submits a prompt, Read-All step, or AI tool request.
  * 2. Smooth overlapping scroll, swipe, tap, and back gestures via dispatchGesture().
  *
  * Least-privilege: canRetrieveWindowContent is false — no passwords or raw text trees are ever scraped.
  */
 class ScreenPulseAccessibilityService : AccessibilityService() {
+
+    @Volatile
+    private var lastScreenshotElapsedMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -67,7 +71,8 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
 
     /**
      * Captures a single compressed screenshot on demand (Android 11 / API 30+).
-     * Temporarily hides our own overlay bubble/sheet before snapping so it never blocks the screen.
+     * Proactively respects Android's minimum screenshot interval before hiding the overlay,
+     * and hides our own bubble/sheet briefly so it never blocks the screen.
      */
     suspend fun captureCleanScreenshot(
         maxWidth: Int,
@@ -83,21 +88,27 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             )
         }
 
+        // Wait out Android's ~950ms takeScreenshot throttle BEFORE hiding our UI so the overlay never flickers.
+        val sinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
+        if (lastScreenshotElapsedMs > 0L && sinceLast in 0L until MIN_SCREENSHOT_INTERVAL_MS) {
+            delay(MIN_SCREENSHOT_INTERVAL_MS - sinceLast)
+        }
+
         val overlaySetter = if (hideOverlay) ScreenControlBridge.overlayVisibilitySetter else null
         return try {
             if (overlaySetter != null) {
                 withContext(Dispatchers.Main.immediate) {
                     overlaySetter(false)
                 }
-                // Let WindowManager/SurfaceFlinger commit at least ~200ms of clean frames without our overlay.
-                delay(220L)
+                // Let WindowManager/SurfaceFlinger commit clean frames without our overlay.
+                delay(210L)
             }
 
             val firstResult = takeScreenshotApi30()
             val rawBitmap = if (firstResult.isFailure && retryOnThrottle) {
                 val msg = firstResult.exceptionOrNull()?.message.orEmpty()
                 if (msg.contains("interval", ignoreCase = true) || msg.contains("code=3")) {
-                    delay(520L)
+                    delay(1020L)
                     takeScreenshotApi30().getOrThrow()
                 } else {
                     firstResult.getOrThrow()
@@ -105,6 +116,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             } else {
                 firstResult.getOrThrow()
             }
+            lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
 
             // Restore our overlay right away before JPEG compression so the UI feels instant.
             if (overlaySetter != null) {
@@ -207,17 +219,17 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
             source
         }
 
-        // Compute tiny 16×16 luminance grid from the scaled frame (fast, <1ms) for bottom detection.
+        // Bulk pixel read for ultra-fast 16×16 luminance grid (bottom-of-page detection).
         val gridThumb = Bitmap.createScaledBitmap(scaled, GRID_SIZE, GRID_SIZE, true)
-        val luminanceGrid = IntArray(GRID_SIZE * GRID_SIZE)
-        for (y in 0 until GRID_SIZE) {
-            for (x in 0 until GRID_SIZE) {
-                val px = gridThumb.getPixel(x, y)
-                luminanceGrid[y * GRID_SIZE + x] =
-                    (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
-            }
-        }
+        val rawPixels = IntArray(GRID_SIZE * GRID_SIZE)
+        gridThumb.getPixels(rawPixels, 0, GRID_SIZE, 0, 0, GRID_SIZE, GRID_SIZE)
         gridThumb.recycle()
+
+        val luminanceGrid = IntArray(GRID_SIZE * GRID_SIZE)
+        for (i in rawPixels.indices) {
+            val px = rawPixels[i]
+            luminanceGrid[i] = (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
+        }
 
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(30, 90), out)
@@ -235,36 +247,36 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Scrolls down with deliberate overlap so content like Reddit comments is never skipped.
-     * Example: overlapPercent=32 scrolls ~49%–54% of total screen height (keeping ~32% of viewport visible).
+     * Scrolls down cleanly within the safe scrollable zone (avoiding bottom nav bars & top app bars)
+     * with deliberate overlap so content like Reddit comments is never skipped.
      */
-    suspend fun scrollDown(overlapPercent: Int = 32, durationMs: Long = 520L): Boolean {
+    suspend fun scrollDown(overlapPercent: Int = 32, durationMs: Long = 480L): Boolean {
         val (w, h) = displaySize()
-        val usableFraction = 0.74f
+        val usableFraction = 0.62f
         val scrollFraction = usableFraction * (1f - overlapPercent.coerceIn(15, 55) / 100f)
         val startX = w * 0.50f
-        val startY = h * 0.80f
-        val endY = (startY - h * scrollFraction).coerceAtLeast(h * 0.14f)
+        val startY = h * 0.78f
+        val endY = (startY - h * scrollFraction).coerceAtLeast(h * 0.16f)
         return performSwipe(startX, startY, startX, endY, durationMs)
     }
 
-    suspend fun scrollUp(overlapPercent: Int = 32, durationMs: Long = 520L): Boolean {
+    suspend fun scrollUp(overlapPercent: Int = 32, durationMs: Long = 480L): Boolean {
         val (w, h) = displaySize()
-        val usableFraction = 0.74f
+        val usableFraction = 0.62f
         val scrollFraction = usableFraction * (1f - overlapPercent.coerceIn(15, 55) / 100f)
         val startX = w * 0.50f
-        val startY = h * 0.24f
-        val endY = (startY + h * scrollFraction).coerceAtMost(h * 0.86f)
+        val startY = h * 0.28f
+        val endY = (startY + h * scrollFraction).coerceAtMost(h * 0.84f)
         return performSwipe(startX, startY, startX, endY, durationMs)
     }
 
-    suspend fun swipeLeft(durationMs: Long = 360L): Boolean {
+    suspend fun swipeLeft(durationMs: Long = 340L): Boolean {
         val (w, h) = displaySize()
         val y = h * 0.50f
         return performSwipe(w * 0.82f, y, w * 0.18f, y, durationMs)
     }
 
-    suspend fun swipeRight(durationMs: Long = 360L): Boolean {
+    suspend fun swipeRight(durationMs: Long = 340L): Boolean {
         val (w, h) = displaySize()
         val y = h * 0.50f
         return performSwipe(w * 0.18f, y, w * 0.82f, y, durationMs)
@@ -299,7 +311,6 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean {
-        val overlaySetter = ScreenControlBridge.overlayVisibilitySetter
         return try {
             val completed = withTimeoutOrNull(2500L) {
                 suspendCancellableCoroutine { cont ->
@@ -321,7 +332,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
                     }
                 }
             } ?: false
-            if (!completed && overlaySetter != null) {
+            if (!completed) {
                 Log.w(TAG, "Gesture did not complete cleanly.")
             }
             completed
@@ -339,6 +350,7 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "ScreenPulseA11y"
         private const val GRID_SIZE = 16
+        private const val MIN_SCREENSHOT_INTERVAL_MS = 950L
 
         @Volatile
         var instance: ScreenPulseAccessibilityService? = null

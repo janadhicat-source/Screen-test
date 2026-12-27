@@ -384,6 +384,7 @@ private fun ScreenPulseRoot(
                             onInterrupt = viewModel::interrupt,
                             onReconnect = { viewModel.reconnect(useFallback = false) },
                             onSwitchModel = viewModel::switchPrimaryModel,
+                            onSwitchPersona = { persona -> viewModel.switchPersona(persona) },
                             onNewSession = viewModel::startNewSession,
                             onSendPrompt = viewModel::sendPrompt,
                             onReplayVoice = viewModel::replayVoice,
@@ -428,6 +429,8 @@ private fun ScreenPulseRoot(
                             },
                             onSetPrimaryModel = viewModel::switchPrimaryModel,
                             onSetFallbackModel = viewModel::setFallbackModel,
+                            onSetPersona = { persona -> viewModel.switchPersona(persona) },
+                            onToggleExpressiveVoice = viewModel::setExpressiveVoiceEnabled,
                             onSetCaptureMode = viewModel::setCaptureMode,
                             onSetScrollOverlap = viewModel::setScrollOverlapPercent,
                             onToggleHideOverlay = viewModel::setHideOverlayDuringCapture,
@@ -440,6 +443,7 @@ private fun ScreenPulseRoot(
                             onTogglePrivacyShield = viewModel::togglePrivacyShield,
                             onToggleAutoBubble = viewModel::setAutoBubbleOnLeave,
                             onSetThemeMode = viewModel::setThemeMode,
+                            onDebugTokenUpdated = viewModel::onDebugTokenUpdated,
                             onTestFailoverReconnect = {
                                 currentTab = AppTab.LIVE
                                 viewModel.reconnect(useFallback = true)

@@ -4,6 +4,7 @@ import android.content.Context
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.data.model.EmotionMood
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,14 +12,15 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * On-device TextToSpeech voice output engine with instant barge-in interruption,
- * mute support, and adjustable speech rate.
+ * On-device TextToSpeech replay engine with instant barge-in interruption,
+ * mute support, subtle emotional pitch/rate shaping, and adjustable speech rate.
  */
 class VoiceOutputEngine(context: Context) {
 
     private var tts: TextToSpeech? = null
     private var isInitialized = false
     private var currentSpeechRate = 1.05f
+    private var currentMood = EmotionMood.WARM
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -73,16 +75,29 @@ class VoiceOutputEngine(context: Context) {
         }
     }
 
+    fun setMood(mood: EmotionMood) {
+        currentMood = mood
+    }
+
     fun speak(text: String) {
         val cleanText = text
             .replace("[Voice-only mode]", "")
+            .replace("[END_OF_CONTENT]", "")
             .replace(Regex("[*_`#]+"), "")
             .replace(Regex("\\[(.*?)\\]\\((.*?)\\)"), "$1")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (!isInitialized || cleanText.isBlank()) return
         try {
-            tts?.setSpeechRate(currentSpeechRate)
+            val (pitchScale, rateScale) = when (currentMood) {
+                EmotionMood.LAUGHING, EmotionMood.EXCITED -> 1.09f to 1.06f
+                EmotionMood.SAD, EmotionMood.EMPATHETIC -> 0.94f to 0.92f
+                EmotionMood.CALM -> 0.97f to 0.94f
+                EmotionMood.WARM -> 1.03f to 1.0f
+                EmotionMood.NEUTRAL -> 1.0f to 1.0f
+            }
+            tts?.setPitch(pitchScale)
+            tts?.setSpeechRate((currentSpeechRate * rateScale).coerceIn(0.7f, 1.6f))
             val utteranceId = "sp_${UUID.randomUUID()}"
             tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
             _isSpeaking.value = true

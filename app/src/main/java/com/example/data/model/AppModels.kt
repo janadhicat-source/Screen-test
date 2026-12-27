@@ -31,6 +31,63 @@ enum class LiveModelOption(
     }
 }
 
+enum class CompanionPersona(
+    val shortLabel: String,
+    val title: String,
+    val subtitle: String
+) {
+    ASSISTANT(
+        shortLabel = "Assistant",
+        title = "Smart Assistant",
+        subtitle = "Clear, sharp, helpful screen & voice companion"
+    ),
+    BEST_FRIEND(
+        shortLabel = "Best Friend",
+        title = "Ride-or-Die Bestie",
+        subtitle = "Warm, playful best friend with genuine laughter, empathy & real emotion"
+    ),
+    COACH(
+        shortLabel = "Hype Coach",
+        title = "Encouraging Coach",
+        subtitle = "Upbeat, motivating energy that celebrates your wins"
+    ),
+    CALM_COMPANION(
+        shortLabel = "Calm",
+        title = "Gentle Confidant",
+        subtitle = "Soft-spoken, soothing, deeply empathetic listener"
+    ),
+    CUSTOM(
+        shortLabel = "Custom",
+        title = "Custom Vibe",
+        subtitle = "Follows any personality or role you tell it in chat"
+    )
+}
+
+enum class EmotionMood(val label: String) {
+    NEUTRAL("Balanced"),
+    WARM("Warm"),
+    LAUGHING("Laughing"),
+    EMPATHETIC("Empathetic"),
+    EXCITED("Hyped"),
+    SAD("Gentle / Sad"),
+    CALM("Calm");
+
+    companion object {
+        fun fromTag(raw: String?): EmotionMood {
+            val lower = raw?.trim()?.lowercase().orEmpty()
+            return when {
+                "laugh" in lower || "funny" in lower || "playful" in lower || "happy" in lower || "joy" in lower -> LAUGHING
+                "sad" in lower || "hurt" in lower || "comfort" in lower || "crying" in lower || "down" in lower -> SAD
+                "empath" in lower || "care" in lower || "sorry" in lower || "support" in lower -> EMPATHETIC
+                "excit" in lower || "hype" in lower || "pump" in lower || "thrill" in lower -> EXCITED
+                "calm" in lower || "sooth" in lower || "peace" in lower || "gentle" in lower -> CALM
+                "warm" in lower || "friend" in lower || "affection" in lower -> WARM
+                else -> NEUTRAL
+            }
+        }
+    }
+}
+
 enum class SessionConnectionState(val label: String) {
     DISCONNECTED("Standby"),
     CONNECTING("Connecting…"),
@@ -83,6 +140,9 @@ data class FrameTelemetry(
 data class AppSettings(
     val primaryModel: LiveModelOption = LiveModelOption.GEMINI_4_LIVE,
     val fallbackModel: LiveModelOption = LiveModelOption.GEMINI_3_8_LIVE,
+    val companionPersona: CompanionPersona = CompanionPersona.ASSISTANT,
+    val expressiveVoiceEnabled: Boolean = true,
+    val customPersonaPrompt: String = "",
     val captureMode: CaptureMode = CaptureMode.ON_DEMAND,
     val scrollOverlapPercent: Int = 32,
     val hideOverlayDuringCapture: Boolean = true,
@@ -125,6 +185,8 @@ data class LiveSessionSnapshot(
     val activeSessionId: Long? = null,
     val connectionState: SessionConnectionState = SessionConnectionState.DISCONNECTED,
     val activeModel: LiveModelOption = LiveModelOption.GEMINI_4_LIVE,
+    val activePersona: CompanionPersona = CompanionPersona.ASSISTANT,
+    val currentMood: EmotionMood = EmotionMood.WARM,
     val isUsingFallback: Boolean = false,
     val isGenerating: Boolean = false,
     val isSpeaking: Boolean = false,

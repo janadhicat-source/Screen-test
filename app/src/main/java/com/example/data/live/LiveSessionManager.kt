@@ -6,6 +6,8 @@ import com.example.data.model.AppSettings
 import com.example.data.model.CaptureMode
 import com.example.data.model.CaptureStatus
 import com.example.data.model.ChatMessage
+import com.example.data.model.CompanionPersona
+import com.example.data.model.EmotionMood
 import com.example.data.model.FrameTelemetry
 import com.example.data.model.LiveModelOption
 import com.example.data.model.LiveSessionSnapshot
@@ -32,9 +34,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Stateful orchestrator for the real-time Gemini Live WebSocket session:
  * - Bridges FirebaseLiveSessionRepository (`gemini-4-live` / `gemini-3.8-live` native audio)
- * - Streams compressed screen frames continuously over the live socket
- * - Streams optional 16kHz PCM microphone input for hands-free voice chat
- * - Persists input & output transcripts cleanly to offline Room storage
+ * - Executes Gemini Live Tool Calls (`scroll_screen`, `swipe_screen`, `tap_screen`, `press_back`,
+ *   `start_read_all`, `stop_read_all`, `capture_fresh_screenshot`, `set_companion_mood`)
+ * - Manages Companion Persona & Emotional expression (Best Friend, Coach, Calm, Custom)
+ * - Streams battery-smart on-demand screenshots or continuous MediaProjection frames
+ * - Persists transcripts cleanly to offline Room storage
  */
 class LiveSessionManager(
     private val aiRepository: AiRepository,
@@ -81,6 +85,7 @@ class LiveSessionManager(
                     }
                     current.copy(
                         activeModel = if (current.isUsingFallback) updated.fallbackModel else updated.primaryModel,
+                        activePersona = updated.companionPersona,
                         frameTelemetry = current.frameTelemetry.copy(captureStatus = captureStatus)
                     )
                 }
@@ -126,10 +131,11 @@ class LiveSessionManager(
                     flushUserTranscript()
                     return
                 }
-                // Flush spoken user utterance when substantive text arrives cleanly.
                 if (currentHeard.endsWith(".") || currentHeard.endsWith("?") || currentHeard.endsWith("!")) {
                     val lower = currentHeard.lowercase()
                     flushUserTranscript()
+                    inferMoodFromUserText(lower)
+                    detectAndApplyPersonaSwitch(currentHeard)
                     if (isReadAllCommand(lower)) {
                         startAutoRead()
                     } else {
@@ -138,10 +144,15 @@ class LiveSessionManager(
                 }
             }
 
+            is LiveServerEvent.ToolCalls -> {
+                handleModelToolCalls(event.calls)
+            }
+
             is LiveServerEvent.OutputTranscriptDelta -> {
                 flushUserTranscript()
                 assistantDraftBuffer.append(event.delta)
                 val draft = assistantDraftBuffer.toString()
+                inferMoodFromAssistantText(draft)
                 _snapshot.update {
                     it.copy(
                         isGenerating = true,
@@ -198,7 +209,10 @@ class LiveSessionManager(
             }
 
             is LiveServerEvent.Error -> {
+                val hadNoDraft = assistantDraftBuffer.isEmpty()
+                val wasGenerating = _snapshot.value.isGenerating
                 savePartialAssistantAsInterrupted()
+                pendingTurnComplete?.cancel()
                 _snapshot.update {
                     it.copy(
                         isGenerating = false,
@@ -207,6 +221,11 @@ class LiveSessionManager(
                             SessionConnectionState.RECONNECTING
                         } else {
                             SessionConnectionState.ERROR
+                        },
+                        lastAssistantReply = if (wasGenerating && hadNoDraft) {
+                            "Live error: ${event.message}"
+                        } else {
+                            it.lastAssistantReply
                         },
                         statusNotice = event.message
                     )
@@ -224,6 +243,242 @@ class LiveSessionManager(
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun handleModelToolCalls(calls: List<LiveToolCall>) {
+        val prefs = _settings.value
+        val sessionId = _snapshot.value.activeSessionId
+        val responses = mutableListOf<LiveToolResult>()
+
+        for (call in calls) {
+            when (call.name) {
+                FirebaseLiveSessionRepository.TOOL_SET_MOOD -> {
+                    val mood = EmotionMood.fromTag(call.args["mood"])
+                    voiceEngine.setMood(mood)
+                    val rawPersona = call.args["persona"]?.trim()?.lowercase().orEmpty()
+                    val matchedPersona = when {
+                        "best" in rawPersona || "friend" in rawPersona -> CompanionPersona.BEST_FRIEND
+                        "coach" in rawPersona -> CompanionPersona.COACH
+                        "calm" in rawPersona -> CompanionPersona.CALM_COMPANION
+                        "assistant" in rawPersona -> CompanionPersona.ASSISTANT
+                        else -> null
+                    }
+                    if (matchedPersona != null && matchedPersona != _settings.value.companionPersona) {
+                        preferencesManager.setCompanionPersona(matchedPersona)
+                    }
+                    _snapshot.update {
+                        it.copy(
+                            currentMood = mood,
+                            activePersona = matchedPersona ?: it.activePersona
+                        )
+                    }
+                    responses += LiveToolResult(
+                        id = call.id,
+                        name = call.name,
+                        result = mapOf("status" to "ok", "mood" to mood.label)
+                    )
+                }
+
+                FirebaseLiveSessionRepository.TOOL_START_READ_ALL -> {
+                    val service = ScreenPulseAccessibilityService.instance
+                    if (service == null) {
+                        _snapshot.update {
+                            it.copy(statusNotice = "Enable Screen Control (Accessibility) to auto-read & scroll.")
+                        }
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf(
+                                "status" to "accessibility_disabled",
+                                "instruction" to "Tell the user kindly to tap 'Enable Control' so you can scroll and read comments."
+                            )
+                        )
+                    } else if (_snapshot.value.isAutoReading) {
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf("status" to "already_reading")
+                        )
+                    } else {
+                        startAutoRead()
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf(
+                                "status" to "started_read_all_loop",
+                                "instruction" to "Give a quick 2-4 word confirmation (e.g. 'Starting now'); the Read-All loop will send page 1 immediately."
+                            )
+                        )
+                    }
+                }
+
+                FirebaseLiveSessionRepository.TOOL_STOP_READ_ALL -> {
+                    stopAutoRead(announce = true)
+                    responses += LiveToolResult(
+                        id = call.id,
+                        name = call.name,
+                        result = mapOf("status" to "stopped")
+                    )
+                }
+
+                FirebaseLiveSessionRepository.TOOL_SCROLL_SCREEN -> {
+                    val service = ScreenPulseAccessibilityService.instance
+                    if (service == null) {
+                        _snapshot.update {
+                            it.copy(statusNotice = "Enable Screen Control (Accessibility) to scroll.")
+                        }
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf(
+                                "status" to "accessibility_disabled",
+                                "instruction" to "Ask the user to tap 'Enable Control' in Accessibility Settings first."
+                            )
+                        )
+                    } else if (_snapshot.value.isAutoReading) {
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf(
+                                "status" to "managed_by_read_all",
+                                "instruction" to "Do not manually scroll during an active Read-All page; the app scrolls automatically after your spoken turn."
+                            )
+                        )
+                    } else {
+                        val dir = call.args["direction"]?.lowercase() ?: "down"
+                        val overlap = call.args["overlap_percent"]?.toIntOrNull()?.coerceIn(15, 50)
+                            ?: prefs.scrollOverlapPercent
+                        _snapshot.update { it.copy(statusNotice = "Scrolling $dir…") }
+                        val ok = if (dir == "up") service.scrollUp(overlap) else service.scrollDown(overlap)
+                        if (!ok) {
+                            responses += LiveToolResult(
+                                id = call.id,
+                                name = call.name,
+                                result = mapOf("status" to "gesture_failed")
+                            )
+                        } else {
+                            delay(720L)
+                            val captured = snapAndPushFrame(prefs, sessionId)
+                            responses += LiveToolResult(
+                                id = call.id,
+                                name = call.name,
+                                result = mapOf(
+                                    "status" to if (captured) "scrolled_and_captured" else "scrolled",
+                                    "direction" to dir,
+                                    "overlap_percent" to overlap.toString()
+                                )
+                            )
+                        }
+                    }
+                }
+
+                FirebaseLiveSessionRepository.TOOL_SWIPE_SCREEN -> {
+                    val service = ScreenPulseAccessibilityService.instance
+                    if (service == null) {
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf("status" to "accessibility_disabled")
+                        )
+                    } else {
+                        val dir = call.args["direction"]?.lowercase() ?: "left"
+                        _snapshot.update { it.copy(statusNotice = "Swiping $dir…") }
+                        val ok = if (dir == "right") service.swipeRight() else service.swipeLeft()
+                        if (ok) {
+                            delay(550L)
+                            val captured = snapAndPushFrame(prefs, sessionId)
+                            responses += LiveToolResult(
+                                id = call.id,
+                                name = call.name,
+                                result = mapOf("status" to if (captured) "swiped_and_captured" else "swiped", "direction" to dir)
+                            )
+                        } else {
+                            responses += LiveToolResult(id = call.id, name = call.name, result = mapOf("status" to "gesture_failed"))
+                        }
+                    }
+                }
+
+                FirebaseLiveSessionRepository.TOOL_TAP_SCREEN -> {
+                    val service = ScreenPulseAccessibilityService.instance
+                    if (service == null) {
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf("status" to "accessibility_disabled")
+                        )
+                    } else {
+                        val xPct = (call.args["x_percent"]?.toFloatOrNull() ?: 50f).coerceIn(2f, 98f)
+                        val yPct = (call.args["y_percent"]?.toFloatOrNull() ?: 50f).coerceIn(2f, 98f)
+                        _snapshot.update { it.copy(statusNotice = "Tapping (${xPct.toInt()}%, ${yPct.toInt()}%)…") }
+                        val ok = service.tapNormalized(xPct / 100f, yPct / 100f)
+                        if (ok) {
+                            delay(650L)
+                            val captured = snapAndPushFrame(prefs, sessionId)
+                            responses += LiveToolResult(
+                                id = call.id,
+                                name = call.name,
+                                result = mapOf("status" to if (captured) "tapped_and_captured" else "tapped")
+                            )
+                        } else {
+                            responses += LiveToolResult(id = call.id, name = call.name, result = mapOf("status" to "gesture_failed"))
+                        }
+                    }
+                }
+
+                FirebaseLiveSessionRepository.TOOL_PRESS_BACK -> {
+                    val service = ScreenPulseAccessibilityService.instance
+                    if (service == null) {
+                        responses += LiveToolResult(
+                            id = call.id,
+                            name = call.name,
+                            result = mapOf("status" to "accessibility_disabled")
+                        )
+                    } else {
+                        _snapshot.update { it.copy(statusNotice = "Pressing Back…") }
+                        val ok = service.performBack()
+                        if (ok) {
+                            delay(600L)
+                            val captured = snapAndPushFrame(prefs, sessionId)
+                            responses += LiveToolResult(
+                                id = call.id,
+                                name = call.name,
+                                result = mapOf("status" to if (captured) "went_back_and_captured" else "went_back")
+                            )
+                        } else {
+                            responses += LiveToolResult(id = call.id, name = call.name, result = mapOf("status" to "gesture_failed"))
+                        }
+                    }
+                }
+
+                FirebaseLiveSessionRepository.TOOL_CAPTURE_FRESH -> {
+                    val captured = snapAndPushFrame(prefs, sessionId)
+                    responses += LiveToolResult(
+                        id = call.id,
+                        name = call.name,
+                        result = mapOf("status" to if (captured) "captured" else "capture_unavailable")
+                    )
+                }
+            }
+        }
+
+        if (responses.isNotEmpty()) {
+            aiRepository.sendToolResponses(responses)
+        }
+    }
+
+    private suspend fun snapAndPushFrame(prefs: AppSettings, sessionId: Long?): Boolean {
+        if (prefs.privacyShieldActive) return false
+        return when (val outcome = captureBestSingleFrame(prefs)) {
+            is CaptureOutcome.Success -> {
+                if (sessionId != null) {
+                    recordFrameTelemetryOnly(outcome.frame, sessionId)
+                }
+                aiRepository.sendScreenFrame(outcome.frame.jpegBytes, outcome.frame.width, outcome.frame.height)
+                delay(200L)
+                true
+            }
+            else -> false
         }
     }
 
@@ -269,7 +524,11 @@ class LiveSessionManager(
     suspend fun ensureConnected(useFallback: Boolean = false): Long {
         val current = _snapshot.value
         val existingId = current.activeSessionId
-        if (existingId != null && current.connectionState == SessionConnectionState.CONNECTED && !useFallback) {
+        if (existingId != null &&
+            current.connectionState == SessionConnectionState.CONNECTED &&
+            aiRepository.isConnected &&
+            !useFallback
+        ) {
             return existingId
         }
 
@@ -285,12 +544,19 @@ class LiveSessionManager(
                     SessionConnectionState.CONNECTING
                 },
                 activeModel = targetModel,
+                activePersona = prefs.companionPersona,
                 isUsingFallback = useFallback,
                 statusNotice = null
             )
         }
 
-        val result = aiRepository.connect(targetModel, tokenToResume)
+        val result = aiRepository.connect(
+            model = targetModel,
+            resumeToken = tokenToResume,
+            persona = prefs.companionPersona,
+            expressiveVoice = prefs.expressiveVoiceEnabled,
+            customPersonaPrompt = prefs.customPersonaPrompt
+        )
         val resumeToken = result.getOrElse { err ->
             val errMsg = err.message.orEmpty()
             val isConfigOrAuth = errMsg.contains("app check", ignoreCase = true) ||
@@ -326,6 +592,7 @@ class LiveSessionManager(
                 activeSessionId = sessionId,
                 connectionState = SessionConnectionState.CONNECTED,
                 activeModel = targetModel,
+                activePersona = prefs.companionPersona,
                 isUsingFallback = useFallback,
                 resumeToken = resumeToken,
                 reconnectAttempts = 0,
@@ -364,7 +631,7 @@ class LiveSessionManager(
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty()) return
 
-        // Instant local command interception for Stop / Read All / direct gestures.
+        // 1. Instant local command interception for explicit single-step Stop / exact Read All.
         if (isStopCommand(prompt)) {
             stopAutoRead(announce = true)
             interruptCurrentTurn(recordInterruption = true)
@@ -378,42 +645,106 @@ class LiveSessionManager(
 
         scope.launch {
             try {
-                // Direct single-gesture commands (e.g., "scroll down", "go back") run instantly.
+                // 2. Direct single-gesture commands (e.g., "scroll down", "go back") run instantly.
                 val gestureLabel = handleDirectGestureCommand(prompt, silentIfNone = false)
                 if (gestureLabel != null) {
                     _snapshot.update { it.copy(statusNotice = gestureLabel) }
                     return@launch
                 }
 
-                // Stop any ongoing Read-All loop when user sends a fresh question.
+                // 3. Stop any ongoing Read-All loop when user sends a fresh question.
                 stopAutoRead(announce = false)
 
-                // Instant barge-in flush before starting the new turn.
+                // 4. Instant barge-in flush before starting the new turn.
                 interruptCurrentTurn(recordInterruption = true)
+
+                // 5. Update mood & persona dynamically from natural prompt phrasing (e.g., "act like my best friend").
+                inferMoodFromUserText(prompt)
+                val switchedPersona = detectAndApplyPersonaSwitch(prompt)
 
                 val sessionId = ensureConnected(useFallback = _snapshot.value.isUsingFallback)
 
-                // Battery-smart on-demand screenshot: snap ONE clean frame only when user submits!
+                // 6. Battery-smart on-demand screenshot: snap ONE clean frame only when user submits!
                 val prefs = _settings.value
                 var capturedFrame: CapturedFrame? = null
                 var capturedNotice: String? = null
+                var noSnapshotContextNote: String? = null
 
                 if (prefs.captureMode == CaptureMode.ON_DEMAND && !prefs.privacyShieldActive) {
-                    capturedFrame = captureBestSingleFrame(prefs)
-                    if (capturedFrame == null) {
-                        val helpMsg = "Can't take a screenshot yet because 'ScreenPulse Screen Control' is off in Android Accessibility Settings. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings), or switch to Live Video + Share Screen."
-                        _snapshot.update {
-                            it.copy(
-                                isGenerating = false,
-                                streamingDraft = "",
-                                lastAssistantReply = helpMsg,
-                                statusNotice = "Screen Control is off — enable it to snap screenshots on send."
-                            )
+                    val outcome = captureBestSingleFrame(prefs)
+                    when (outcome) {
+                        is CaptureOutcome.Success -> {
+                            capturedFrame = outcome.frame
+                            recordFrameTelemetryOnly(outcome.frame, sessionId)
+                            capturedNotice = "Snapshot attached (${String.format("%.1f", outcome.frame.jpegBytes.size / 1024f)} KB) · battery saved."
                         }
-                        return@launch
+                        is CaptureOutcome.Unavailable -> {
+                            if (looksLikeScreenQuery(prompt)) {
+                                val helpMsg = "Can't see or scroll your screen yet because 'ScreenPulse Screen Control' is off in Android Accessibility Settings. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings), or switch to Live Video + Share Screen."
+                                sessionRepository.appendMessage(
+                                    ChatMessage(
+                                        sessionId = sessionId,
+                                        role = MessageRole.USER,
+                                        content = prompt,
+                                        modelId = _snapshot.value.activeModel.id,
+                                        frameCountAtTurn = _snapshot.value.frameTelemetry.framesSent
+                                    )
+                                )
+                                sessionRepository.appendMessage(
+                                    ChatMessage(
+                                        sessionId = sessionId,
+                                        role = MessageRole.SYSTEM,
+                                        content = helpMsg,
+                                        modelId = _snapshot.value.activeModel.id,
+                                        frameCountAtTurn = _snapshot.value.frameTelemetry.framesSent
+                                    )
+                                )
+                                _snapshot.update {
+                                    it.copy(
+                                        isGenerating = false,
+                                        streamingDraft = "",
+                                        lastAssistantReply = helpMsg,
+                                        statusNotice = "Screen Control is off — enable it to snap screenshots & scroll."
+                                    )
+                                }
+                                return@launch
+                            } else {
+                                // Pure chat / emotional prompt works seamlessly even when Screen Control is off!
+                                noSnapshotContextNote = "[System context: Screen Control is currently OFF so no screenshot is attached. Respond warmly and directly to the user's conversation or emotional request.]"
+                                capturedNotice = switchedPersona?.let { "Switched to ${it.shortLabel} mode." }
+                                    ?: "Chatting without screenshot (Screen Control is off)."
+                            }
+                        }
+                        is CaptureOutcome.Failed -> {
+                            if (looksLikeScreenQuery(prompt)) {
+                                val errMsg = "Screenshot failed (${outcome.reason}). Please try again in a second."
+                                sessionRepository.appendMessage(
+                                    ChatMessage(
+                                        sessionId = sessionId,
+                                        role = MessageRole.SYSTEM,
+                                        content = errMsg,
+                                        modelId = _snapshot.value.activeModel.id,
+                                        frameCountAtTurn = _snapshot.value.frameTelemetry.framesSent
+                                    )
+                                )
+                                _snapshot.update {
+                                    it.copy(
+                                        isGenerating = false,
+                                        streamingDraft = "",
+                                        lastAssistantReply = errMsg,
+                                        statusNotice = errMsg
+                                    )
+                                }
+                                return@launch
+                            } else {
+                                noSnapshotContextNote = "[System context: Screenshot skipped temporarily. Respond naturally to the user's message.]"
+                            }
+                        }
                     }
-                    recordFrameTelemetryOnly(capturedFrame, sessionId)
-                    capturedNotice = "Snapshot attached (${String.format("%.1f", capturedFrame.jpegBytes.size / 1024f)} KB) · battery saved."
+                }
+
+                if (switchedPersona != null && capturedNotice == null) {
+                    capturedNotice = "${switchedPersona.title} active — expressive emotion on."
                 }
 
                 val frameCount = _snapshot.value.frameTelemetry.framesSent
@@ -440,20 +771,32 @@ class LiveSessionManager(
                     )
                 }
 
+                val promptToModel = buildString {
+                    if (switchedPersona != null) {
+                        append("[Persona Update: Immediately adopt ${switchedPersona.title} (${switchedPersona.subtitle}) and express genuine emotion in your voice, including laughter, warmth, sadness, or hype as fits the moment.] ")
+                    }
+                    if (noSnapshotContextNote != null) {
+                        append(noSnapshotContextNote).append(' ')
+                    }
+                    append(prompt)
+                }
+
                 if (capturedFrame != null) {
-                    aiRepository.sendSnapshotAndTextTurn(capturedFrame.jpegBytes, prompt)
+                    aiRepository.sendSnapshotAndTextTurn(capturedFrame.jpegBytes, promptToModel)
                 } else {
-                    aiRepository.sendTextTurn(prompt)
+                    aiRepository.sendTextTurn(promptToModel)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val errText = e.message?.takeIf { it.isNotBlank() } ?: "Live turn failed."
                 _snapshot.update {
                     it.copy(
                         isGenerating = false,
                         streamingDraft = "",
                         connectionState = SessionConnectionState.ERROR,
-                        statusNotice = e.message ?: "Live turn failed."
+                        lastAssistantReply = errText,
+                        statusNotice = errText
                     )
                 }
             }
@@ -526,18 +869,28 @@ class LiveSessionManager(
                         )
                     }
 
-                    val frame = captureBestSingleFrame(prefs)
-                    if (frame == null) {
-                        _snapshot.update {
-                            it.copy(
-                                lastAssistantReply = "Couldn't capture a screenshot for page #$page.",
-                                statusNotice = "Couldn't capture screen for page #$page. Stopped Read All."
-                            )
+                    val frame = when (val outcome = captureBestSingleFrame(prefs)) {
+                        is CaptureOutcome.Success -> outcome.frame
+                        is CaptureOutcome.Failed -> {
+                            _snapshot.update {
+                                it.copy(
+                                    lastAssistantReply = "Couldn't capture page #$page: ${outcome.reason}",
+                                    statusNotice = "Screenshot error on page #$page: ${outcome.reason}"
+                                )
+                            }
+                            null
                         }
-                        break
-                    }
+                        is CaptureOutcome.Unavailable -> {
+                            _snapshot.update {
+                                it.copy(
+                                    lastAssistantReply = "Screen Control disconnected during Read All.",
+                                    statusNotice = "Screen Control disconnected. Stopped Read All."
+                                )
+                            }
+                            null
+                        }
+                    } ?: break
 
-                    // Bottom-of-page detection via luminance fingerprint diff.
                     if (previousFrame != null) {
                         val diff = frame.meanLuminanceDiff(previousFrame)
                         if (diff < BOTTOM_DIFF_THRESHOLD) {
@@ -556,9 +909,9 @@ class LiveSessionManager(
                     recordFrameTelemetryOnly(frame, sessionId)
 
                     val prompt = if (page == 1) {
-                        "Read aloud ALL visible comments or content on this screenshot carefully in order, without skipping any. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
+                        "Read aloud ALL visible comments or content on this screenshot carefully in order, without skipping any. Do NOT call scroll_screen or start_read_all during this turn because the app handles scrolling automatically after you finish. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
                     } else {
-                        "I scrolled down with ~${prefs.scrollOverlapPercent}% overlap so nothing is skipped. Read ONLY the NEW comments or content below where you stopped last time. Do NOT repeat content already read (last read snippet: \"${lastSnippet.takeLast(140)}\"). Skip UI buttons and ads. If the end of the thread is reached, end with $END_MARKER."
+                        "I scrolled down with ~${prefs.scrollOverlapPercent}% overlap so nothing is skipped. Read ONLY the NEW comments or content below where you stopped last time. Do NOT repeat content already read (last read snippet: \"${lastSnippet.takeLast(140)}\"). Do NOT call scroll_screen during this turn. Skip UI buttons and ads. If the end of the thread is reached, end with $END_MARKER."
                     }
 
                     _snapshot.update {
@@ -578,7 +931,6 @@ class LiveSessionManager(
                     }.orEmpty()
                     pendingTurnComplete = null
 
-                    // Wait for Gemini's spoken PCM audio to finish draining before scrolling.
                     var waitMs = 0L
                     while ((_snapshot.value.isSpeaking || _snapshot.value.isGenerating) && waitMs < 40_000L) {
                         delay(150L)
@@ -601,7 +953,6 @@ class LiveSessionManager(
                         lastSnippet = cleaned.takeLast(160)
                     }
 
-                    // Scroll down with deliberate overlap so zero comments are skipped.
                     val overlap = _settings.value.scrollOverlapPercent
                     _snapshot.update {
                         it.copy(autoReadStatus = "Scrolling down (${overlap}% overlap)…")
@@ -613,7 +964,6 @@ class LiveSessionManager(
                         }
                         break
                     }
-                    // Allow scroll inertia and lazy-loaded comments to settle cleanly.
                     delay(880L)
                 }
             } catch (e: CancellationException) {
@@ -666,7 +1016,13 @@ class LiveSessionManager(
         }
     }
 
-    private suspend fun captureBestSingleFrame(prefs: AppSettings): CapturedFrame? {
+    private sealed interface CaptureOutcome {
+        data class Success(val frame: CapturedFrame) : CaptureOutcome
+        data class Failed(val reason: String) : CaptureOutcome
+        data object Unavailable : CaptureOutcome
+    }
+
+    private suspend fun captureBestSingleFrame(prefs: AppSettings): CaptureOutcome {
         val service = ScreenPulseAccessibilityService.instance
         if (service != null) {
             val result = service.captureCleanScreenshot(
@@ -675,10 +1031,19 @@ class LiveSessionManager(
                 hideOverlay = prefs.hideOverlayDuringCapture
             )
             if (result.isSuccess) {
-                return result.getOrNull()
+                val frame = result.getOrNull()
+                if (frame != null) return CaptureOutcome.Success(frame)
             }
+            val fallbackFrame = ScreenControlBridge.latestMediaProjectionFrame
+            if (fallbackFrame != null) {
+                return CaptureOutcome.Success(fallbackFrame)
+            }
+            return CaptureOutcome.Failed(
+                result.exceptionOrNull()?.message ?: "Unable to capture screen."
+            )
         }
-        return ScreenControlBridge.latestMediaProjectionFrame
+        val mpFrame = ScreenControlBridge.latestMediaProjectionFrame
+        return if (mpFrame != null) CaptureOutcome.Success(mpFrame) else CaptureOutcome.Unavailable
     }
 
     private suspend fun recordFrameTelemetryOnly(frame: CapturedFrame, sessionId: Long) {
@@ -704,18 +1069,18 @@ class LiveSessionManager(
         raw: String,
         silentIfNone: Boolean
     ): String? {
-        val lower = raw.trim().lowercase()
+        val lower = raw.trim().lowercase().trimEnd('.', '!', '?')
         val service = ScreenPulseAccessibilityService.instance
         val overlap = _settings.value.scrollOverlapPercent
 
-        val isGesture = lower in setOf(
+        val isExactSingleGesture = lower in setOf(
             "scroll", "scroll down", "scroll down a bit", "next page", "page down",
             "scroll up", "scroll up a bit", "go up", "previous page", "page up",
             "swipe left", "next tab",
             "swipe right", "previous tab",
             "go back", "back"
         )
-        if (!isGesture) return null
+        if (!isExactSingleGesture) return null
         if (service == null) {
             val helpMsg = "Screen Control is off, so I can't scroll yet. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings)."
             if (!silentIfNone) {
@@ -753,20 +1118,155 @@ class LiveSessionManager(
     }
 
     private fun isReadAllCommand(text: String): Boolean {
-        val lower = text.trim().lowercase()
-        return listOf(
+        val lower = text.trim().lowercase().trimEnd('.', '!', '?')
+        return lower in setOf(
+            "read all",
             "read all comments",
+            "read all comments on this post",
             "read comments",
             "read the comments",
-            "read all",
             "read every comment",
             "keep reading",
             "scroll and read",
             "read and scroll",
+            "auto read",
             "read this whole post",
-            "read the whole post",
-            "auto read"
-        ).any { lower.contains(it) }
+            "read the whole post"
+        )
+    }
+
+    private fun looksLikeScreenQuery(prompt: String): Boolean {
+        val lower = prompt.lowercase()
+        val keywords = listOf(
+            "screen", "what is this", "what's this", "what do you see", "look at",
+            "read ", "comment", "post", "thread", "reddit", "facebook", "instagram",
+            "scroll", "swipe", "tap", "click", "error", "page", "button", "photo",
+            "image", "video", "summarize this", "explain this", "on my phone"
+        )
+        return keywords.any { it in lower }
+    }
+
+    private suspend fun detectAndApplyPersonaSwitch(prompt: String): CompanionPersona? {
+        val lower = prompt.lowercase()
+        val detected: Pair<CompanionPersona, String?>? = when {
+            listOf("best friend", "bestie", "close friend", "my buddy", "my bro", "my sis").any { it in lower } &&
+                listOf("act", "be ", "talk", "pretend", "speak", "treat me", "switch").any { it in lower } ->
+                CompanionPersona.BEST_FRIEND to null
+
+            listOf("hype coach", "my coach", "motivate me", "be a coach").any { it in lower } ->
+                CompanionPersona.COACH to null
+
+            listOf("calm listener", "gentle friend", "talk softly", "comfort me").any { it in lower } ->
+                CompanionPersona.CALM_COMPANION to null
+
+            listOf("normal assistant", "regular assistant", "back to assistant", "professional mode").any { it in lower } ->
+                CompanionPersona.ASSISTANT to null
+
+            lower.startsWith("act like ") || lower.startsWith("pretend to be ") || lower.startsWith("talk like ") ->
+                CompanionPersona.CUSTOM to prompt
+
+            else -> null
+        }
+        val (target, custom) = detected ?: return null
+        preferencesManager.setCompanionPersona(target, custom)
+        val initialMood = when (target) {
+            CompanionPersona.BEST_FRIEND -> EmotionMood.WARM
+            CompanionPersona.COACH -> EmotionMood.EXCITED
+            CompanionPersona.CALM_COMPANION -> EmotionMood.CALM
+            CompanionPersona.ASSISTANT -> EmotionMood.NEUTRAL
+            CompanionPersona.CUSTOM -> EmotionMood.WARM
+        }
+        voiceEngine.setMood(initialMood)
+        _snapshot.update { it.copy(activePersona = target, currentMood = initialMood) }
+        return target
+    }
+
+    private fun inferMoodFromUserText(text: String) {
+        val lower = text.lowercase()
+        val mood = when {
+            listOf("sad", "cry", "depressed", "lonely", "heartbroken", "hurt", "stressed", "anxious", "rough day", "bad day", "miss ").any { it in lower } ->
+                EmotionMood.EMPATHETIC
+            listOf("haha", "lol", "lmao", "funny", "joke", "laugh", "hilarious", "😂", "🤣").any { it in lower } ->
+                EmotionMood.LAUGHING
+            listOf("yay", "awesome", "amazing", "excited", "won", "celebrate", "lets go", "let's go", "🎉").any { it in lower } ->
+                EmotionMood.EXCITED
+            listOf("calm", "relax", "breathe", "sleep", "tired").any { it in lower } ->
+                EmotionMood.CALM
+            else -> null
+        } ?: return
+        voiceEngine.setMood(mood)
+        _snapshot.update { it.copy(currentMood = mood) }
+    }
+
+    private fun inferMoodFromAssistantText(draft: String) {
+        val lower = draft.lowercase()
+        val mood = when {
+            listOf("haha", "hehe", "😂", "that's hilarious", "cracking me up").any { it in lower } ->
+                EmotionMood.LAUGHING
+            listOf("i'm so sorry", "here for you", "hug", "heavy", "tough").any { it in lower } ->
+                EmotionMood.EMPATHETIC
+            else -> null
+        } ?: return
+        voiceEngine.setMood(mood)
+        _snapshot.update { it.copy(currentMood = mood) }
+    }
+
+    fun switchPersona(persona: CompanionPersona, customPrompt: String? = null) {
+        scope.launch {
+            preferencesManager.setCompanionPersona(persona, customPrompt)
+            val mood = when (persona) {
+                CompanionPersona.BEST_FRIEND -> EmotionMood.WARM
+                CompanionPersona.COACH -> EmotionMood.EXCITED
+                CompanionPersona.CALM_COMPANION -> EmotionMood.CALM
+                CompanionPersona.ASSISTANT -> EmotionMood.NEUTRAL
+                CompanionPersona.CUSTOM -> EmotionMood.WARM
+            }
+            voiceEngine.setMood(mood)
+            val wasConnected = _snapshot.value.connectionState == SessionConnectionState.CONNECTED && aiRepository.isConnected
+            _snapshot.update {
+                it.copy(
+                    activePersona = persona,
+                    currentMood = mood,
+                    statusNotice = "${persona.title} mode active."
+                )
+            }
+            if (wasConnected) {
+                reconnectWithResumption(useFallbackModel = _snapshot.value.isUsingFallback)
+            }
+        }
+    }
+
+    fun setExpressiveVoiceEnabled(enabled: Boolean) {
+        scope.launch {
+            preferencesManager.setExpressiveVoiceEnabled(enabled)
+            val wasConnected = _snapshot.value.connectionState == SessionConnectionState.CONNECTED && aiRepository.isConnected
+            _snapshot.update {
+                it.copy(
+                    statusNotice = if (enabled) {
+                        "Expressive emotional voice enabled."
+                    } else {
+                        "Neutral voice tone enabled."
+                    }
+                )
+            }
+            if (wasConnected) {
+                reconnectWithResumption(useFallbackModel = _snapshot.value.isUsingFallback)
+            }
+        }
+    }
+
+    fun onDebugTokenUpdated() {
+        scope.launch {
+            if (_snapshot.value.connectionState == SessionConnectionState.CONNECTED || aiRepository.isConnected) {
+                aiRepository.disconnect()
+                _snapshot.update {
+                    it.copy(
+                        connectionState = SessionConnectionState.DISCONNECTED,
+                        statusNotice = "App Check debug token updated — ready to reconnect."
+                    )
+                }
+            }
+        }
     }
 
     fun startMic() {
@@ -791,7 +1291,7 @@ class LiveSessionManager(
             _snapshot.update {
                 it.copy(
                     isMicActive = started,
-                    statusNotice = if (started) "Live mic active — speak anytime." else it.statusNotice
+                    statusNotice = if (started) "Live mic active — speak naturally." else it.statusNotice
                 )
             }
         }
@@ -837,7 +1337,7 @@ class LiveSessionManager(
                     statusNotice = if (useFallbackModel) {
                         "Switching to fallback ${_settings.value.fallbackModel.id}…"
                     } else {
-                        "Reconnecting live session…"
+                        "Refreshing live session…"
                     }
                 )
             }
@@ -847,8 +1347,9 @@ class LiveSessionManager(
                 ensureConnected(useFallback = useFallbackModel)
             }.onSuccess {
                 val activeModel = _snapshot.value.activeModel
+                val activePersona = _snapshot.value.activePersona
                 _snapshot.update {
-                    it.copy(statusNotice = "Live on ${activeModel.id} (voice: ${activeModel.defaultVoice}).")
+                    it.copy(statusNotice = "Live on ${activeModel.id} · ${activePersona.shortLabel} (${activeModel.defaultVoice}).")
                 }
             }
         }
