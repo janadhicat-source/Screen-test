@@ -1,7 +1,10 @@
 package com.example.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -10,6 +13,7 @@ import android.os.Build
 import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -339,5 +343,17 @@ class ScreenPulseAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: ScreenPulseAccessibilityService? = null
             private set
+
+        fun isEnabledInSystem(context: Context): Boolean {
+            return runCatching {
+                val am = context.getSystemService(AccessibilityManager::class.java) ?: return false
+                val target = ComponentName(context, ScreenPulseAccessibilityService::class.java)
+                am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                    .any { info ->
+                        val si = info.resolveInfo?.serviceInfo ?: return@any false
+                        si.packageName == target.packageName && si.name == target.className
+                    }
+            }.getOrDefault(false)
+        }
     }
 }

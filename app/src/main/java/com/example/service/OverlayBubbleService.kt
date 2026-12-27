@@ -345,6 +345,7 @@ class OverlayBubbleService : Service() {
     }
 
     private fun expandChatSheet() {
+        ScreenControlBridge.refreshAccessibilityState(this)
         if (sheetView != null) {
             isSheetExpanded = true
             positionSheetNearBubble()
@@ -491,8 +492,16 @@ class OverlayBubbleService : Service() {
         }
 
         val readAllBtn = buildCompactActionButton("Read All", "#0F3D4C", "#22D3EE") {
-            if (sessionManager.snapshot.value.isAutoReading) {
+            val snap = sessionManager.snapshot.value
+            if (snap.isAutoReading) {
                 sessionManager.stopAutoRead()
+            } else if (!snap.accessibilityConnected) {
+                collapseChatSheet()
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra(MainActivity.EXTRA_OPEN_ACCESSIBILITY_GUIDE, true)
+                }
+                startActivity(intent)
             } else {
                 collapseChatSheet()
                 sessionManager.startAutoRead()
@@ -668,16 +677,37 @@ class OverlayBubbleService : Service() {
                     }
                     sheetModeNotice?.text = when {
                         snap.isAutoReading && snap.autoReadStatus.isNotBlank() -> snap.autoReadStatus
+                        !snap.statusNotice.isNullOrBlank() -> snap.statusNotice
                         snap.accessibilityConnected -> "Battery-smart snapshot · Bubble auto-hides before snap"
-                        else -> "Tip: Enable Screen Control in Settings for auto-snap & scroll"
+                        else -> "Screen Control OFF — tap Enable Control to snap & scroll"
                     }
-                    sheetReadAllButton?.text = if (snap.isAutoReading) "Stop Read" else "Read All"
+                    sheetModeNotice?.setTextColor(
+                        Color.parseColor(
+                            when {
+                                snap.isAutoReading -> "#22D3EE"
+                                snap.accessibilityConnected -> "#34D399"
+                                else -> "#FBBF24"
+                            }
+                        )
+                    )
+                    sheetReadAllButton?.text = when {
+                        snap.isAutoReading -> "Stop Read"
+                        !snap.accessibilityConnected -> "Enable Control"
+                        else -> "Read All"
+                    }
                     sheetReadAllButton?.setTextColor(
-                        Color.parseColor(if (snap.isAutoReading) "#FB7185" else "#22D3EE")
+                        Color.parseColor(
+                            when {
+                                snap.isAutoReading -> "#FB7185"
+                                !snap.accessibilityConnected -> "#FBBF24"
+                                else -> "#22D3EE"
+                            }
+                        )
                     )
                     val previewText = when {
                         snap.streamingDraft.isNotBlank() -> snap.streamingDraft
                         snap.lastAssistantReply.isNotBlank() -> snap.lastAssistantReply
+                        !snap.accessibilityConnected -> "Tap 'Enable Control' below so ScreenPulse can take a clean screenshot when you ask and scroll for you."
                         else -> "Ask a question about what is currently on your screen."
                     }
                     sheetReplyText?.text = previewText
@@ -696,14 +726,36 @@ class OverlayBubbleService : Service() {
         } else {
             "${snap.activeModel.id} · ${prefs.captureMode.shortLabel}"
         }
-        sheetModeNotice?.text = if (snap.accessibilityConnected) {
-            "Battery-smart snapshot · Bubble auto-hides before snap"
-        } else {
-            "Tip: Enable Screen Control in Settings for auto-snap & scroll"
+        sheetModeNotice?.text = when {
+            !snap.statusNotice.isNullOrBlank() -> snap.statusNotice
+            snap.accessibilityConnected -> "Battery-smart snapshot · Bubble auto-hides before snap"
+            else -> "Screen Control OFF — tap Enable Control to snap & scroll"
         }
-        sheetReadAllButton?.text = if (snap.isAutoReading) "Stop Read" else "Read All"
+        sheetModeNotice?.setTextColor(
+            Color.parseColor(if (snap.accessibilityConnected) "#34D399" else "#FBBF24")
+        )
+        sheetReadAllButton?.text = when {
+            snap.isAutoReading -> "Stop Read"
+            !snap.accessibilityConnected -> "Enable Control"
+            else -> "Read All"
+        }
+        sheetReadAllButton?.setTextColor(
+            Color.parseColor(
+                when {
+                    snap.isAutoReading -> "#FB7185"
+                    !snap.accessibilityConnected -> "#FBBF24"
+                    else -> "#22D3EE"
+                }
+            )
+        )
         sheetReplyText?.text = snap.streamingDraft.ifBlank {
-            snap.lastAssistantReply.ifBlank { "Ask a question about what is currently on your screen." }
+            snap.lastAssistantReply.ifBlank {
+                if (!snap.accessibilityConnected) {
+                    "Tap 'Enable Control' below so ScreenPulse can take a clean screenshot when you ask and scroll for you."
+                } else {
+                    "Ask a question about what is currently on your screen."
+                }
+            }
         }
         sheetMuteButton?.text = if (prefs.isMuted) "Unmute" else "Mute"
     }

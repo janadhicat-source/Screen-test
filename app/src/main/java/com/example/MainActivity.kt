@@ -58,6 +58,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.live.configureAppCheck
 import com.example.data.model.CaptureStatus
 import com.example.service.OverlayBubbleService
+import com.example.service.ScreenControlBridge
 import com.example.service.ScreenCaptureService
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.LiveStudioScreen
@@ -82,11 +83,16 @@ class MainActivity : ComponentActivity() {
         (application as ScreenPulseApp).container.liveSessionManager
     }
 
+    private var openAccessibilityGuideFlag = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
+        if (intent?.getBooleanExtra(EXTRA_OPEN_ACCESSIBILITY_GUIDE, false) == true) {
+            openAccessibilityGuideFlag.value = true
+        }
 
         enableEdgeToEdge()
 
@@ -102,8 +108,20 @@ class MainActivity : ComponentActivity() {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
 
             ScreenPulseTheme(themeMode = settings.themeMode) {
-                ScreenPulseRoot(viewModel = viewModel)
+                ScreenPulseRoot(
+                    viewModel = viewModel,
+                    openAccessibilityTrigger = openAccessibilityGuideFlag.value,
+                    onConsumeAccessibilityTrigger = { openAccessibilityGuideFlag.value = false }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_ACCESSIBILITY_GUIDE, false)) {
+            openAccessibilityGuideFlag.value = true
         }
     }
 
@@ -128,10 +146,18 @@ class MainActivity : ComponentActivity() {
             startService(intent)
         }
     }
+
+    companion object {
+        const val EXTRA_OPEN_ACCESSIBILITY_GUIDE = "extra_open_accessibility_guide"
+    }
 }
 
 @Composable
-private fun ScreenPulseRoot(viewModel: MainViewModel) {
+private fun ScreenPulseRoot(
+    viewModel: MainViewModel,
+    openAccessibilityTrigger: Boolean,
+    onConsumeAccessibilityTrigger: () -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -145,7 +171,12 @@ private fun ScreenPulseRoot(viewModel: MainViewModel) {
     var currentTab by remember { mutableStateOf(AppTab.LIVE) }
     var showScreenShareDisclosure by remember { mutableStateOf(false) }
     var showOverlayDisclosure by remember { mutableStateOf(false) }
-    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
+    var showAccessibilityDisclosure by remember(openAccessibilityTrigger) {
+        mutableStateOf(openAccessibilityTrigger)
+    }
+    if (openAccessibilityTrigger) {
+        onConsumeAccessibilityTrigger()
+    }
 
     var hasOverlayPermission by remember {
         mutableStateOf(Settings.canDrawOverlays(context))
@@ -160,6 +191,7 @@ private fun ScreenPulseRoot(viewModel: MainViewModel) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotificationPermission = checkNotificationPermission(context)
+                ScreenControlBridge.refreshAccessibilityState(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -238,6 +270,14 @@ private fun ScreenPulseRoot(viewModel: MainViewModel) {
 
     fun openAccessibilitySettings() {
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        runCatching { context.startActivity(intent) }
+    }
+
+    fun openAppInfoSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
         runCatching { context.startActivity(intent) }
     }
 
@@ -475,10 +515,10 @@ private fun ScreenPulseRoot(viewModel: MainViewModel) {
             title = { Text("Enable Screen Control") },
             text = {
                 Text(
-                    "Turn on 'ScreenPulse Screen Control' in Android Accessibility Settings to unlock:\n\n" +
-                        "• Battery-Smart Snapshots: Takes a single screenshot only when you send a prompt (auto-hiding our floating bubble so it never blocks your screen).\n" +
-                        "• Scroll & Gesture Control: Scrolls, swipes, or presses Back only when you ask — including reading all comments on a post without skipping until you say Stop.\n\n" +
-                        "ScreenPulse never reads passwords, keystrokes, or background app text trees."
+                    "Turn on 'ScreenPulse Screen Control' in Android Accessibility Settings (Installed apps) so we can:\n\n" +
+                        "1. Snap a clean screenshot only when you hit Send (hiding our bubble automatically).\n" +
+                        "2. Scroll, swipe, or read all comments when you ask.\n\n" +
+                        "Sideloaded APK tip (Android 13+): If the toggle is greyed out as a 'Restricted setting', tap 'App Info' below → tap ⋮ (top right) → 'Allow restricted settings', then open Accessibility."
                 )
             },
             confirmButton = {
@@ -488,12 +528,21 @@ private fun ScreenPulseRoot(viewModel: MainViewModel) {
                         openAccessibilitySettings()
                     }
                 ) {
-                    Text("Open Settings")
+                    Text("Accessibility")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAccessibilityDisclosure = false }) {
-                    Text("Not Now")
+                Row {
+                    TextButton(
+                        onClick = {
+                            openAppInfoSettings()
+                        }
+                    ) {
+                        Text("App Info")
+                    }
+                    TextButton(onClick = { showAccessibilityDisclosure = false }) {
+                        Text("Close")
+                    }
                 }
             }
         )

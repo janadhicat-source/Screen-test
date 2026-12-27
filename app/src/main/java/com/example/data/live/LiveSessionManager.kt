@@ -395,17 +395,25 @@ class LiveSessionManager(
 
                 // Battery-smart on-demand screenshot: snap ONE clean frame only when user submits!
                 val prefs = _settings.value
+                var capturedFrame: CapturedFrame? = null
                 var capturedNotice: String? = null
+
                 if (prefs.captureMode == CaptureMode.ON_DEMAND && !prefs.privacyShieldActive) {
-                    val captured = captureBestSingleFrame(prefs)
-                    if (captured != null) {
-                        recordAndSendSingleFrame(captured, sessionId)
-                        capturedNotice = "Snapshot sent (${String.format("%.1f", captured.jpegBytes.size / 1024f)} KB) · idle battery saved."
-                    } else if (!_snapshot.value.accessibilityConnected &&
-                        _snapshot.value.frameTelemetry.captureStatus == CaptureStatus.OFF
-                    ) {
-                        capturedNotice = "No screen access yet — enable Screen Control in Settings for auto-screenshots on send."
+                    capturedFrame = captureBestSingleFrame(prefs)
+                    if (capturedFrame == null) {
+                        val helpMsg = "Can't take a screenshot yet because 'ScreenPulse Screen Control' is off in Android Accessibility Settings. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings), or switch to Live Video + Share Screen."
+                        _snapshot.update {
+                            it.copy(
+                                isGenerating = false,
+                                streamingDraft = "",
+                                lastAssistantReply = helpMsg,
+                                statusNotice = "Screen Control is off — enable it to snap screenshots on send."
+                            )
+                        }
+                        return@launch
                     }
+                    recordFrameTelemetryOnly(capturedFrame, sessionId)
+                    capturedNotice = "Snapshot attached (${String.format("%.1f", capturedFrame.jpegBytes.size / 1024f)} KB) · battery saved."
                 }
 
                 val frameCount = _snapshot.value.frameTelemetry.framesSent
@@ -432,7 +440,11 @@ class LiveSessionManager(
                     )
                 }
 
-                aiRepository.sendTextTurn(prompt)
+                if (capturedFrame != null) {
+                    aiRepository.sendSnapshotAndTextTurn(capturedFrame.jpegBytes, prompt)
+                } else {
+                    aiRepository.sendTextTurn(prompt)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -456,16 +468,21 @@ class LiveSessionManager(
     fun startAutoRead() {
         val service = ScreenPulseAccessibilityService.instance
         if (service == null) {
+            val helpMsg = "To auto-read and scroll comments, turn on 'ScreenPulse Screen Control' in Android Accessibility Settings (tap 'Enable Control' below; on Android 13+, first tap App Info → ⋮ → Allow restricted settings)."
             _snapshot.update {
                 it.copy(
-                    statusNotice = "Enable Screen Control (Accessibility) in Settings to auto-read & scroll comments."
+                    lastAssistantReply = helpMsg,
+                    statusNotice = "Enable Screen Control (Accessibility) to auto-read & scroll."
                 )
             }
             return
         }
         if (_settings.value.privacyShieldActive) {
             _snapshot.update {
-                it.copy(statusNotice = "Turn off Privacy Shield before starting Read All.")
+                it.copy(
+                    lastAssistantReply = "Privacy Shield is currently active. Turn off Privacy Shield before starting Read All.",
+                    statusNotice = "Turn off Privacy Shield before starting Read All."
+                )
             }
             return
         }
@@ -512,7 +529,10 @@ class LiveSessionManager(
                     val frame = captureBestSingleFrame(prefs)
                     if (frame == null) {
                         _snapshot.update {
-                            it.copy(statusNotice = "Couldn't capture screen for page #$page. Stopped Read All.")
+                            it.copy(
+                                lastAssistantReply = "Couldn't capture a screenshot for page #$page.",
+                                statusNotice = "Couldn't capture screen for page #$page. Stopped Read All."
+                            )
                         }
                         break
                     }
@@ -533,10 +553,10 @@ class LiveSessionManager(
                     }
                     previousFrame = frame
 
-                    recordAndSendSingleFrame(frame, sessionId)
+                    recordFrameTelemetryOnly(frame, sessionId)
 
                     val prompt = if (page == 1) {
-                        "Read aloud ALL visible comments or content on this screen carefully in order, without skipping any. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
+                        "Read aloud ALL visible comments or content on this screenshot carefully in order, without skipping any. Skip UI buttons and ads. If you clearly see the end of the entire thread with no more comments below, end with $END_MARKER."
                     } else {
                         "I scrolled down with ~${prefs.scrollOverlapPercent}% overlap so nothing is skipped. Read ONLY the NEW comments or content below where you stopped last time. Do NOT repeat content already read (last read snippet: \"${lastSnippet.takeLast(140)}\"). Skip UI buttons and ads. If the end of the thread is reached, end with $END_MARKER."
                     }
@@ -551,7 +571,7 @@ class LiveSessionManager(
 
                     val turnDeferred = CompletableDeferred<String>()
                     pendingTurnComplete = turnDeferred
-                    aiRepository.sendTextTurn(prompt)
+                    aiRepository.sendSnapshotAndTextTurn(frame.jpegBytes, prompt)
 
                     val reply = withTimeoutOrNull(45_000L) {
                         turnDeferred.await()
@@ -661,7 +681,7 @@ class LiveSessionManager(
         return ScreenControlBridge.latestMediaProjectionFrame
     }
 
-    private suspend fun recordAndSendSingleFrame(frame: CapturedFrame, sessionId: Long) {
+    private suspend fun recordFrameTelemetryOnly(frame: CapturedFrame, sessionId: Long) {
         val now = System.currentTimeMillis()
         val currentTelemetry = _snapshot.value.frameTelemetry
         val newFrameCount = currentTelemetry.framesSent + 1
@@ -677,10 +697,7 @@ class LiveSessionManager(
                 )
             )
         }
-        aiRepository.sendScreenFrame(frame.jpegBytes, frame.width, frame.height)
         sessionRepository.updateFrameCount(sessionId, newFrameCount)
-        // Small gap so the WebSocket delivers the fresh frame ahead of the prompt turn.
-        delay(120L)
     }
 
     private suspend fun handleDirectGestureCommand(
@@ -692,7 +709,7 @@ class LiveSessionManager(
         val overlap = _settings.value.scrollOverlapPercent
 
         val isGesture = lower in setOf(
-            "scroll down", "scroll down a bit", "next page", "page down",
+            "scroll", "scroll down", "scroll down a bit", "next page", "page down",
             "scroll up", "scroll up a bit", "go up", "previous page", "page up",
             "swipe left", "next tab",
             "swipe right", "previous tab",
@@ -700,11 +717,15 @@ class LiveSessionManager(
         )
         if (!isGesture) return null
         if (service == null) {
-            return if (silentIfNone) null else "Enable Screen Control (Accessibility) in Settings to perform scroll/swipe gestures."
+            val helpMsg = "Screen Control is off, so I can't scroll yet. Tap 'Enable Control' below (on Android 13+, first open App Info → ⋮ → Allow restricted settings)."
+            if (!silentIfNone) {
+                _snapshot.update { it.copy(lastAssistantReply = helpMsg) }
+            }
+            return if (silentIfNone) null else "Enable Screen Control (Accessibility) to scroll/swipe."
         }
 
         return when (lower) {
-            "scroll down", "scroll down a bit", "next page", "page down" -> {
+            "scroll", "scroll down", "scroll down a bit", "next page", "page down" -> {
                 if (service.scrollDown(overlap)) "Scrolled down ($overlap% overlap)." else "Scroll down failed."
             }
             "scroll up", "scroll up a bit", "go up", "previous page", "page up" -> {
@@ -735,10 +756,13 @@ class LiveSessionManager(
         val lower = text.trim().lowercase()
         return listOf(
             "read all comments",
+            "read comments",
+            "read the comments",
             "read all",
             "read every comment",
             "keep reading",
             "scroll and read",
+            "read and scroll",
             "read this whole post",
             "read the whole post",
             "auto read"

@@ -234,6 +234,39 @@ class FirebaseLiveSessionRepository(
         }
     }
 
+    override suspend fun sendSnapshotAndTextTurn(
+        jpegBytes: ByteArray,
+        prompt: String
+    ) {
+        val session = activeSession ?: run {
+            _events.emit(
+                LiveServerEvent.Error(
+                    message = "Live session is not connected.",
+                    isTransient = true
+                )
+            )
+            return
+        }
+        try {
+            pcmPlayer.flush()
+            val turnContent = content("user") {
+                inlineData(jpegBytes, "image/jpeg")
+                text(prompt)
+            }
+            session.send(turnContent, turnComplete = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "sendSnapshotAndTextTurn failed", e)
+            _events.emit(
+                LiveServerEvent.Error(
+                    message = e.localizedMessage ?: "Failed sending screenshot & message to live session.",
+                    isTransient = isTransientError(e.localizedMessage.orEmpty())
+                )
+            )
+        }
+    }
+
     override suspend fun sendScreenFrame(
         jpegBytes: ByteArray,
         width: Int,

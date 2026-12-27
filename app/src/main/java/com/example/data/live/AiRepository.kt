@@ -30,6 +30,11 @@ interface AiRepository {
 
     suspend fun sendTextTurn(prompt: String)
 
+    suspend fun sendSnapshotAndTextTurn(
+        jpegBytes: ByteArray,
+        prompt: String
+    )
+
     suspend fun sendScreenFrame(
         jpegBytes: ByteArray,
         width: Int,

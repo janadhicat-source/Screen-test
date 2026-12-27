@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,5 +47,11 @@ object ScreenControlBridge {
 
     internal fun setAccessibilityConnected(connected: Boolean) {
         _accessibilityConnected.value = connected
+    }
+
+    fun refreshAccessibilityState(context: Context) {
+        val active = ScreenPulseAccessibilityService.instance != null &&
+            ScreenPulseAccessibilityService.isEnabledInSystem(context)
+        _accessibilityConnected.value = active
     }
 }
