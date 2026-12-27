@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">ScreenPulse Live</string>
+    <string name="accessibility_service_label">ScreenPulse Screen Control</string>
+    <string name="accessibility_service_description">Lets ScreenPulse Live take a single screenshot only when you submit a question (saving battery) and perform scroll, swipe, or back gestures when you ask (such as reading all comments until you say stop). Does not read passwords, keystrokes, or window text trees.</string>
+</resources>
